@@ -399,9 +399,12 @@ static void InjectChild(HANDLE proc) {
 
 static decltype(&CreateProcessW) Real_CreateProcessW;
 static decltype(&CreateProcessA) Real_CreateProcessA;
+static decltype(&CreateProcessAsUserW) Real_CreateProcessAsUserW;
+static decltype(&CreateProcessAsUserA) Real_CreateProcessAsUserA;
+static decltype(&CreateProcessWithTokenW) Real_CreateProcessWithTokenW;
 
-static void AfterCreate(LPPROCESS_INFORMATION pi, DWORD flags) {
-    Log(L"child process %lu started", pi->dwProcessId);
+static void AfterCreate(LPPROCESS_INFORMATION pi, DWORD flags, const wchar_t* via) {
+    Log(L"spawned child %lu via %s%s", pi->dwProcessId, via, Offline() ? L"" : L" (online, left alone)");
     if (Offline()) InjectChild(pi->hProcess);
     if (!(flags & CREATE_SUSPENDED)) ResumeThread(pi->hThread);
 }
@@ -409,13 +412,34 @@ static void AfterCreate(LPPROCESS_INFORMATION pi, DWORD flags) {
 static BOOL WINAPI Hook_CreateProcessW(LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta,
         BOOL inherit, DWORD flags, LPVOID env, LPCWSTR dir, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
     BOOL ok = Real_CreateProcessW(app, cmd, pa, ta, inherit, flags | CREATE_SUSPENDED, env, dir, si, pi);
-    if (ok) AfterCreate(pi, flags);
+    if (ok) AfterCreate(pi, flags, L"CreateProcessW");
     return ok;
 }
 static BOOL WINAPI Hook_CreateProcessA(LPCSTR app, LPSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta,
         BOOL inherit, DWORD flags, LPVOID env, LPCSTR dir, LPSTARTUPINFOA si, LPPROCESS_INFORMATION pi) {
     BOOL ok = Real_CreateProcessA(app, cmd, pa, ta, inherit, flags | CREATE_SUSPENDED, env, dir, si, pi);
-    if (ok) AfterCreate(pi, flags);
+    if (ok) AfterCreate(pi, flags, L"CreateProcessA");
+    return ok;
+}
+// Services launch helpers into the user session with these, so acad's licensing agents are
+// born through a service, not as a child of acad. Hook them too, so a hooked service's
+// children are suspended and injected before they can fire their first (blocked) call.
+static BOOL WINAPI Hook_CreateProcessAsUserW(HANDLE tok, LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa,
+        LPSECURITY_ATTRIBUTES ta, BOOL inherit, DWORD flags, LPVOID env, LPCWSTR dir, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
+    BOOL ok = Real_CreateProcessAsUserW(tok, app, cmd, pa, ta, inherit, flags | CREATE_SUSPENDED, env, dir, si, pi);
+    if (ok) AfterCreate(pi, flags, L"CreateProcessAsUserW");
+    return ok;
+}
+static BOOL WINAPI Hook_CreateProcessAsUserA(HANDLE tok, LPCSTR app, LPSTR cmd, LPSECURITY_ATTRIBUTES pa,
+        LPSECURITY_ATTRIBUTES ta, BOOL inherit, DWORD flags, LPVOID env, LPCSTR dir, LPSTARTUPINFOA si, LPPROCESS_INFORMATION pi) {
+    BOOL ok = Real_CreateProcessAsUserA(tok, app, cmd, pa, ta, inherit, flags | CREATE_SUSPENDED, env, dir, si, pi);
+    if (ok) AfterCreate(pi, flags, L"CreateProcessAsUserA");
+    return ok;
+}
+static BOOL WINAPI Hook_CreateProcessWithTokenW(HANDLE tok, DWORD logonFlags, LPCWSTR app, LPWSTR cmd, DWORD flags,
+        LPVOID env, LPCWSTR dir, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
+    BOOL ok = Real_CreateProcessWithTokenW(tok, logonFlags, app, cmd, flags | CREATE_SUSPENDED, env, dir, si, pi);
+    if (ok) AfterCreate(pi, flags, L"CreateProcessWithTokenW");
     return ok;
 }
 
@@ -458,6 +482,9 @@ static Hook g_hooks[] = {
     // kernel32 and kernelbase export distinct addresses; match both.
     PASS(L"kernel32.dll", CreateProcessW), PASS(L"kernelbase.dll", CreateProcessW),
     PASS(L"kernel32.dll", CreateProcessA), PASS(L"kernelbase.dll", CreateProcessA),
+    PASS(L"advapi32.dll", CreateProcessAsUserW), PASS(L"kernelbase.dll", CreateProcessAsUserW),
+    PASS(L"advapi32.dll", CreateProcessAsUserA), PASS(L"kernel32.dll", CreateProcessAsUserA),
+    PASS(L"advapi32.dll", CreateProcessWithTokenW),
     PASS(L"kernel32.dll", GetProcAddress), PASS(L"kernelbase.dll", GetProcAddress),
 };
 

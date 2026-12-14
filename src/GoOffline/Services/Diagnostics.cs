@@ -48,8 +48,24 @@ public static class Diagnostics
             if (HookResults.TryGetValue(pid, out var last) && last == result) return;
             HookResults[pid] = result;
         }
-        Note($"hook {Describe(pid)}: {result}");
+        Note($"hook {Describe(pid)}{Lineage(pid)}: {result}");
         Watch(pid);
+    }
+
+    /// <summary>Who spawned this process, and how long it ran before we hooked it — a long
+    /// "alive" time means it could have fired its first network call before being caught.</summary>
+    private static string Lineage(int pid)
+    {
+        try
+        {
+            string parent = ProcessService.ParentMap().TryGetValue(pid, out var pp)
+                ? $"child of {Describe(pp)}" : "no parent";
+            string age = "";
+            try { age = $", alive {(DateTime.Now - Process.GetProcessById(pid).StartTime).TotalMilliseconds:0}ms"; }
+            catch { /* exited or protected */ }
+            return $" ({parent}{age})";
+        }
+        catch { return ""; }
     }
 
     /// <summary>Note the exit code when this process ends.</summary>

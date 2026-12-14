@@ -51,8 +51,14 @@ public static class UniversalBlockService
         var sys32  = Environment.GetFolderPath(Environment.SpecialFolder.System);
         var sysWow = Environment.GetFolderPath(Environment.SpecialFolder.SystemX86);
 
+        // These live *directly* in System32/SysWOW64. Requiring the immediate parent to be
+        // exactly that folder stops a lookalike dropped in a writable subdir (System32\Tasks,
+        // spool\drivers\color, …) from being exempted.
         if (InfrastructureNames.Contains(name, StringComparer.OrdinalIgnoreCase))
-            return Under(full, sys32) || Under(full, sysWow);
+        {
+            var parent = Path.GetDirectoryName(full);
+            return DirEquals(parent, sys32) || DirEquals(parent, sysWow);
+        }
 
         if (name.Equals("msedgewebview2.exe", StringComparison.OrdinalIgnoreCase))
         {
@@ -69,6 +75,11 @@ public static class UniversalBlockService
         !string.IsNullOrEmpty(root) &&
         path.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
                         StringComparison.OrdinalIgnoreCase);
+
+    private static bool DirEquals(string? a, string b) =>
+        a != null && string.Equals(a.TrimEnd(Path.DirectorySeparatorChar),
+                                   b.TrimEnd(Path.DirectorySeparatorChar),
+                                   StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Every .exe under exePath's folder that we should block together with it.</summary>
     public static List<string> SiblingExes(string exePath)
