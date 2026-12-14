@@ -39,6 +39,7 @@ public partial class MainWindow : Window
         }
         EmptyHint.Visibility = _apps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
+        InjectionService.LockHookDlls();
         // Lets hooks reach licensing services running as SYSTEM.
         try { System.Diagnostics.Process.EnterDebugMode(); } catch { /* not elevated */ }
         Closed += (_, _) => Release(_apps.SelectMany(a => a.ExtraBlocked));

@@ -129,6 +129,22 @@ public static class InjectionService
         }
     }
 
+    private static readonly List<FileStream> HookLocks = new();
+
+    /// <summary>
+    /// Hold the hook DLLs open (read-share only) so they can't be swapped while we load them
+    /// into elevated and SYSTEM processes.
+    /// </summary>
+    public static void LockHookDlls()
+    {
+        foreach (var name in new[] { "GoOfflineHook64.dll", "GoOfflineHook32.dll" })
+        {
+            var path = Path.Combine(AppContext.BaseDirectory, "native", name);
+            if (File.Exists(path))
+                HookLocks.Add(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read));
+        }
+    }
+
     // --- Injection ---------------------------------------------------------------
 
     /// <summary>Inject the hook DLL into one PID. Never throws; returns a reason the caller can act on.</summary>
@@ -242,7 +258,7 @@ public static class InjectionService
     {
         var dir = Path.GetDirectoryName(exePath);
         if (!Environment.IsPrivilegedProcess)
-            return CreateProcessW(exePath, null, IntPtr.Zero, IntPtr.Zero,
+            return CreateProcessW(exePath, $"\"{exePath}\"", IntPtr.Zero, IntPtr.Zero,
                 false, CREATE_SUSPENDED, IntPtr.Zero, dir, ref si, out pi);
 
         pi = default;
@@ -254,7 +270,7 @@ public static class InjectionService
         {
             return OpenProcessToken(proc, TokenDuplicate, out token)
                 && DuplicateTokenEx(token, MaximumAllowed, IntPtr.Zero, 2, 1, out primary)
-                && CreateProcessWithTokenW(primary, 0, exePath, null, CREATE_SUSPENDED,
+                && CreateProcessWithTokenW(primary, 0, exePath, $"\"{exePath}\"", CREATE_SUSPENDED,
                        IntPtr.Zero, dir, ref si, out pi);
         }
         finally

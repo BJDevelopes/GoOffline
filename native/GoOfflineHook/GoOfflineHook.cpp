@@ -303,12 +303,18 @@ static HRESULT STDMETHODCALLTYPE Nlm_Disconnected(void* self, int* v) {
     *v = 0; Log(L"NetworkListManager: reported disconnected"); return S_OK;
 }
 
+// Serialised: two threads saving and restoring the same page's protection can leave it
+// read-only under the other's write. Nothing inside takes the loader lock.
+static SRWLOCK g_patchLock = SRWLOCK_INIT;
+
 static void WriteSlot(void** slot, void* value) {
+    AcquireSRWLockExclusive(&g_patchLock);
     DWORD old;
     if (*slot != value && VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) {
         *slot = value;
         VirtualProtect(slot, sizeof(void*), old, &old);
     }
+    ReleaseSRWLockExclusive(&g_patchLock);
 }
 
 static decltype(&CoCreateInstance) Real_CoCreateInstance;
@@ -381,22 +387,8 @@ static BOOL WINAPI Hook_CreateProcessA(LPCSTR app, LPSTR cmd, LPSECURITY_ATTRIBU
 
 // --- Loader ------------------------------------------------------------------
 
-static void PatchAllModules();
-
-static decltype(&LoadLibraryA)   Real_LoadLibraryA;
-static decltype(&LoadLibraryW)   Real_LoadLibraryW;
-static decltype(&LoadLibraryExA) Real_LoadLibraryExA;
-static decltype(&LoadLibraryExW) Real_LoadLibraryExW;
 static decltype(&GetProcAddress) Real_GetProcAddress;
 
-static HMODULE AfterLoad(HMODULE h) {
-    if (h) { DWORD err = GetLastError(); PatchAllModules(); SetLastError(err); }
-    return h;
-}
-static HMODULE WINAPI Hook_LoadLibraryA(LPCSTR n)                       { return AfterLoad(Real_LoadLibraryA(n)); }
-static HMODULE WINAPI Hook_LoadLibraryW(LPCWSTR n)                      { return AfterLoad(Real_LoadLibraryW(n)); }
-static HMODULE WINAPI Hook_LoadLibraryExA(LPCSTR n, HANDLE f, DWORD g)  { return AfterLoad(Real_LoadLibraryExA(n, f, g)); }
-static HMODULE WINAPI Hook_LoadLibraryExW(LPCWSTR n, HANDLE f, DWORD g) { return AfterLoad(Real_LoadLibraryExW(n, f, g)); }
 static FARPROC WINAPI Hook_GetProcAddress(HMODULE m, LPCSTR name);
 
 // --- Hook table --------------------------------------------------------------
@@ -432,10 +424,6 @@ static Hook g_hooks[] = {
     // kernel32 and kernelbase export distinct addresses; match both.
     PASS(L"kernel32.dll", CreateProcessW), PASS(L"kernelbase.dll", CreateProcessW),
     PASS(L"kernel32.dll", CreateProcessA), PASS(L"kernelbase.dll", CreateProcessA),
-    PASS(L"kernel32.dll", LoadLibraryA),   PASS(L"kernelbase.dll", LoadLibraryA),
-    PASS(L"kernel32.dll", LoadLibraryW),   PASS(L"kernelbase.dll", LoadLibraryW),
-    PASS(L"kernel32.dll", LoadLibraryExA), PASS(L"kernelbase.dll", LoadLibraryExA),
-    PASS(L"kernel32.dll", LoadLibraryExW), PASS(L"kernelbase.dll", LoadLibraryExW),
     PASS(L"kernel32.dll", GetProcAddress), PASS(L"kernelbase.dll", GetProcAddress),
 };
 
@@ -459,14 +447,28 @@ static void* Replacement(void* fn) {
 
 static FARPROC WINAPI Hook_GetProcAddress(HMODULE m, LPCSTR name) {
     FARPROC fn = Real_GetProcAddress(m, name);
-    if (!fn) return fn;
-    void* r = Replacement((void*)fn);
-    if (!r) {
-        // The DLL may have been loaded by a path we don't see; resolve and look again.
-        DWORD err = GetLastError(); ResolveTargets(); SetLastError(err);
-        r = Replacement((void*)fn);
-    }
+    void* r = fn ? Replacement((void*)fn) : nullptr;
     return r ? (FARPROC)r : fn;
+}
+
+// Delay-loaded imports are bound on first use by ntdll, past our GetProcAddress hook, so
+// write the stub into the slot up front. WinHTTP reaches ws2_32 this way.
+static void PatchDelayImports(BYTE* base, const IMAGE_DATA_DIRECTORY& dir) {
+    if (!dir.VirtualAddress) return;
+    for (auto d = (IMAGE_DELAYLOAD_DESCRIPTOR*)(base + dir.VirtualAddress); d->DllNameRVA; ++d) {
+        if (!d->Attributes.RvaBased) continue;
+        HMODULE target = GetModuleHandleA((const char*)(base + d->DllNameRVA));
+        if (!target) continue;
+        auto name = (IMAGE_THUNK_DATA*)(base + d->ImportNameTableRVA);
+        auto slot = (IMAGE_THUNK_DATA*)(base + d->ImportAddressTableRVA);
+        for (; name->u1.AddressOfData; ++name, ++slot) {
+            LPCSTR func = IMAGE_SNAP_BY_ORDINAL(name->u1.Ordinal)
+                ? MAKEINTRESOURCEA(IMAGE_ORDINAL(name->u1.Ordinal))
+                : (LPCSTR)((IMAGE_IMPORT_BY_NAME*)(base + name->u1.AddressOfData))->Name;
+            if (void* r = Replacement((void*)GetProcAddress(target, func)))
+                WriteSlot((void**)&slot->u1.Function, r);
+        }
+    }
 }
 
 static void PatchModule(HMODULE mod) {
@@ -479,6 +481,7 @@ static void PatchModule(HMODULE mod) {
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
     auto nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    PatchDelayImports(base, nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT]);
     auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (!dir.VirtualAddress) return;
 
@@ -498,7 +501,62 @@ static void PatchAllModules() {
     for (DWORD i = 0; i < count; ++i) PatchModule(mods[i]);
 }
 
+// The loader calls this once per newly mapped DLL, after its imports are bound and before
+// its code runs, holding the loader lock (so nothing can unload it underneath us).
+struct DllNotification { ULONG flags; const void* fullName; const void* baseName; PVOID base; ULONG size; };
+typedef VOID (CALLBACK *DllNotify)(ULONG, const DllNotification*, PVOID);
+typedef LONG (NTAPI *RegisterDllNotify)(ULONG, DllNotify, PVOID, PVOID*);
+
+static VOID CALLBACK OnDllEvent(ULONG reason, const DllNotification* data, PVOID) {
+    if (reason != 1) return; // 1 = loaded
+    DWORD err = GetLastError();
+    ResolveTargets();
+    PatchModule((HMODULE)data->base);
+    SetLastError(err);
+}
+
+static void WatchForNewModules() {
+    auto reg = (RegisterDllNotify)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");
+    PVOID cookie;
+    if (reg) reg(0, OnDllEvent, nullptr, &cookie);
+}
+
+// Temp folders are user-controllable, so an elevated or SYSTEM process must not write
+// there: a planted link would turn the log into a privileged file write.
+static bool Unprivileged() {
+    HANDLE token;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    BYTE buf[128];
+    DWORD len = 0;
+    bool low = false;
+    if (GetTokenInformation(token, TokenIntegrityLevel, buf, sizeof(buf), &len)) {
+        PSID sid = ((TOKEN_MANDATORY_LABEL*)buf)->Label.Sid;
+        low = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1) < SECURITY_MANDATORY_HIGH_RID;
+    }
+    CloseHandle(token);
+    return low;
+}
+
+// Records where a crash happened. First-chance, so the program may still handle it.
+static LONG g_faults;
+static LONG CALLBACK LogFault(EXCEPTION_POINTERS* e) {
+    DWORD code = e->ExceptionRecord->ExceptionCode;
+    if ((code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION ||
+         code == EXCEPTION_PRIV_INSTRUCTION || code == 0xC0000409 || code == 0xC0000374) &&
+        InterlockedIncrement(&g_faults) <= 20) {
+        void* at = e->ExceptionRecord->ExceptionAddress;
+        HMODULE m = nullptr;
+        wchar_t module[MAX_PATH] = L"(no module)";
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)at, &m))
+            GetModuleFileNameW(m, module, MAX_PATH);
+        Log(L"fault 0x%08X in %s +0x%IX", code, module, (size_t)((BYTE*)at - (BYTE*)m));
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void OpenLog() {
+    if (!Unprivileged()) return;
     wchar_t temp[MAX_PATH], exe[MAX_PATH];
     if (!GetTempPathW(MAX_PATH, temp) || !GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
     wchar_t* name = wcsrchr(exe, L'\\');
@@ -508,6 +566,7 @@ static void OpenLog() {
     CreateDirectoryW(dir, nullptr);
     _snwprintf_s(g_logPath, _TRUNCATE, L"%s\\hook-%s-%lu.log", dir, name, GetCurrentProcessId());
     Log(L"hooks loaded into %s", exe);
+    AddVectoredExceptionHandler(0, LogFault);
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
@@ -524,6 +583,15 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             L"D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;OW)", SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr);
         g_online = CreateEventW(&sa, TRUE, FALSE, name);
         LocalFree(sa.lpSecurityDescriptor);
+        // Never unload: patched imports and the loader callback point into this DLL.
+        HMODULE pinned;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           (LPCWSTR)hModule, &pinned);
+        // Delay-imported targets must be resolvable before their first use.
+        const wchar_t* preload[] = { L"dnsapi.dll", L"iphlpapi.dll" };
+        for (auto dll : preload)
+            LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        WatchForNewModules();
         PatchAllModules();
     }
     return TRUE;
