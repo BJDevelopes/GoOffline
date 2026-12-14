@@ -27,24 +27,15 @@ public partial class MainWindow : Window
         AppList.ItemsSource = _apps;
         _apps.CollectionChanged += (_, _) => EmptyHint.Visibility = _apps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
-        HashSet<string> blocked;
-        try { blocked = FirewallService.GetBlockedPaths(); }
-        catch (Exception ex) { blocked = new(); SetStatus("Couldn't read firewall: " + ex.Message); }
-
-        // Saved list + anything already blocked by a GoOffline rule (e.g. list file was deleted).
+        // WFP filters are session-scoped — nothing is blocked on startup.
+        // Load the saved app list; users flip the switch to go offline.
         var stored = AppStore.Load();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var s in stored)
         {
             if (seen.Add(s.Path))
-            {
-                var entry = new AppEntry(s.Path) { IsOffline = blocked.Contains(s.Path), HardMode = s.HardMode };
-                if (s.ExtraBlocked != null) entry.ExtraBlocked = new List<string>(s.ExtraBlocked);
-                _apps.Add(entry);
-            }
+                _apps.Add(new AppEntry(s.Path) { HardMode = s.HardMode });
         }
-        foreach (var p in blocked)
-            if (seen.Add(p)) _apps.Add(new AppEntry(p) { IsOffline = true });
         EmptyHint.Visibility = _apps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         _timer.Tick += async (_, _) => await RefreshRunningAsync();
@@ -151,19 +142,17 @@ public partial class MainWindow : Window
         {
             if (goOffline)
             {
-                // Universal: block the whole install folder + any running descendants,
-                // not just the main exe. Catches helper .exes, auto-updaters, licensing
-                // daemons, and child processes that keep the socket on their own.
+                // WFP kernel-level block + DLL injection so the app sees airplane-mode errors.
                 var blocked = UniversalBlockService.BlockAll(app.Path);
                 app.ExtraBlocked = blocked;
                 app.IsOffline = true;
                 int cut = 0;
                 foreach (var p in blocked) cut += CutConnections(p);
-                var extra = app.HardMode ? ApplyHardMode(app) : "";
+                var hookResult = ApplyHardMode(app);
                 int helpers = blocked.Count - 1;
                 string helperBlurb = helpers > 0 ? $", {helpers} helper .exe(s)" : "";
                 SetStatus($"{app.Name} is offline" + helperBlurb +
-                    (cut > 0 ? $" — dropped {cut} connection(s)" : "") + extra + ".");
+                    (cut > 0 ? $" — dropped {cut} connection(s)" : "") + hookResult + ".");
 
                 var stray = FindStrayCopies(app.Path);
                 if (stray.Count > 0)
@@ -247,7 +236,12 @@ public partial class MainWindow : Window
     private void Remove_Click(object sender, RoutedEventArgs e)
     {
         var app = (AppEntry)((Button)sender).DataContext;
-        try { FirewallService.Unblock(app.Path); } catch (Exception ex) { SetStatus("Failed: " + ex.Message); return; }
+        try
+        {
+            var toClear = app.ExtraBlocked.Count > 0 ? app.ExtraBlocked : new List<string> { app.Path };
+            UniversalBlockService.UnblockAll(toClear);
+        }
+        catch (Exception ex) { SetStatus("Failed: " + ex.Message); return; }
         _apps.Remove(app);
         Save();
     }
@@ -256,8 +250,9 @@ public partial class MainWindow : Window
     {
         try
         {
-            FirewallService.UnblockAll();
-            foreach (var a in _apps) a.IsOffline = false;
+            WfpService.UnblockAll();
+            foreach (var a in _apps) { a.IsOffline = false; a.ExtraBlocked = new(); }
+            Save();
             SetStatus("Everything is back online.");
         }
         catch (Exception ex) { SetStatus("Failed: " + ex.Message); }
@@ -280,8 +275,8 @@ public partial class MainWindow : Window
                 return set;
             });
             foreach (var a in _apps) a.IsRunning = running.Contains(a.Path);
-            // Re-apply Hard mode to any newly-spawned processes of hard-mode apps.
-            foreach (var a in _apps.Where(a => a.IsOffline && a.HardMode && a.IsRunning).ToList())
+            // Re-inject hooks into newly-spawned processes of offline apps.
+            foreach (var a in _apps.Where(a => a.IsOffline && a.IsRunning).ToList())
                 _ = Task.Run(() => InjectionService.InjectAll(a.Path));
 
             // Catch new descendants spawned since the switch was flipped: if the main exe
@@ -293,7 +288,7 @@ public partial class MainWindow : Window
                 {
                     try
                     {
-                        FirewallService.Block(newPath);
+                        WfpService.Block(newPath);
                         if (!app.ExtraBlocked.Contains(newPath, StringComparer.OrdinalIgnoreCase))
                             app.ExtraBlocked.Add(newPath);
                     }

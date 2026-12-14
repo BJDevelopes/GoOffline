@@ -81,7 +81,7 @@ public static class UniversalBlockService
 
         foreach (var p in paths)
         {
-            try { FirewallService.Block(p); } catch { /* best effort — report at caller */ }
+            try { WfpService.Block(p); } catch { /* best effort — report at caller */ }
         }
         return paths.ToList();
     }
@@ -89,6 +89,6 @@ public static class UniversalBlockService
     public static void UnblockAll(IEnumerable<string> paths)
     {
         foreach (var p in paths)
-            try { FirewallService.Unblock(p); } catch { }
+            try { WfpService.Unblock(p); } catch { }
     }
 }

@@ -70,6 +70,50 @@ static HINTERNET WINAPI Hook_WinHttpConnect(HINTERNET, LPCWSTR, INTERNET_PORT, D
     SetLastError(ERROR_WINHTTP_CANNOT_CONNECT); return nullptr;
 }
 
+// Network-availability checks — the license manager likely calls these before connecting.
+// Return FALSE/"not connected" so the app takes its offline code path.
+static BOOL WINAPI Hook_InternetGetConnectedState(LPDWORD flags, DWORD) {
+    if (flags) *flags = 0;
+    SetLastError(ERROR_INTERNET_DISCONNECTED);
+    return FALSE;
+}
+static BOOL WINAPI Hook_InternetGetConnectedStateExA(LPDWORD flags, LPSTR, DWORD, DWORD) {
+    if (flags) *flags = 0;
+    SetLastError(ERROR_INTERNET_DISCONNECTED);
+    return FALSE;
+}
+static BOOL WINAPI Hook_InternetGetConnectedStateExW(LPDWORD flags, LPWSTR, DWORD, DWORD) {
+    if (flags) *flags = 0;
+    SetLastError(ERROR_INTERNET_DISCONNECTED);
+    return FALSE;
+}
+static BOOL WINAPI Hook_InternetCheckConnectionA(LPCSTR, DWORD, DWORD) {
+    SetLastError(ERROR_INTERNET_DISCONNECTED); return FALSE;
+}
+static BOOL WINAPI Hook_InternetCheckConnectionW(LPCWSTR, DWORD, DWORD) {
+    SetLastError(ERROR_INTERNET_DISCONNECTED); return FALSE;
+}
+
+// Low-level send/recv — catch apps that skip connect() (UDP) or use raw sockets.
+static int WINAPI Hook_send(SOCKET, const char*, int, int) {
+    WSASetLastError(WSAENETUNREACH); return SOCKET_ERROR;
+}
+static int WINAPI Hook_sendto(SOCKET, const char*, int, int, const struct sockaddr*, int) {
+    WSASetLastError(WSAENETUNREACH); return SOCKET_ERROR;
+}
+static int WINAPI Hook_recv(SOCKET, char*, int, int) {
+    WSASetLastError(WSAENETUNREACH); return SOCKET_ERROR;
+}
+static int WINAPI Hook_recvfrom(SOCKET, char*, int, int, struct sockaddr*, int*) {
+    WSASetLastError(WSAENETUNREACH); return SOCKET_ERROR;
+}
+static int WINAPI Hook_WSASend(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE) {
+    WSASetLastError(WSAENETUNREACH); return SOCKET_ERROR;
+}
+static int WINAPI Hook_WSARecv(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE) {
+    WSASetLastError(WSAENETUNREACH); return SOCKET_ERROR;
+}
+
 // Forward-decl so the LoadLibrary hooks can call the installer.
 static void PatchAllModules();
 
@@ -106,10 +150,21 @@ static const HookEntry kHooks[] = {
     { "ws2_32.dll",  "GetAddrInfoW",    (void*)Hook_GetAddrInfoW },
     { "ws2_32.dll",  "gethostbyname",   (void*)Hook_gethostbyname },
     { "ws2_32.dll",  "WSAStartup",      (void*)Hook_WSAStartup },
+    { "ws2_32.dll",  "send",            (void*)Hook_send },
+    { "ws2_32.dll",  "sendto",          (void*)Hook_sendto },
+    { "ws2_32.dll",  "recv",            (void*)Hook_recv },
+    { "ws2_32.dll",  "recvfrom",        (void*)Hook_recvfrom },
+    { "ws2_32.dll",  "WSASend",         (void*)Hook_WSASend },
+    { "ws2_32.dll",  "WSARecv",         (void*)Hook_WSARecv },
     { "wininet.dll", "InternetOpenA",   (void*)Hook_InternetOpenA },
     { "wininet.dll", "InternetOpenW",   (void*)Hook_InternetOpenW },
     { "wininet.dll", "InternetConnectA",(void*)Hook_InternetConnectA },
     { "wininet.dll", "InternetConnectW",(void*)Hook_InternetConnectW },
+    { "wininet.dll", "InternetGetConnectedState",   (void*)Hook_InternetGetConnectedState },
+    { "wininet.dll", "InternetGetConnectedStateExA", (void*)Hook_InternetGetConnectedStateExA },
+    { "wininet.dll", "InternetGetConnectedStateExW", (void*)Hook_InternetGetConnectedStateExW },
+    { "wininet.dll", "InternetCheckConnectionA",     (void*)Hook_InternetCheckConnectionA },
+    { "wininet.dll", "InternetCheckConnectionW",     (void*)Hook_InternetCheckConnectionW },
     { "winhttp.dll", "WinHttpOpen",     (void*)Hook_WinHttpOpen },
     { "winhttp.dll", "WinHttpConnect",  (void*)Hook_WinHttpConnect },
     { "kernel32.dll","LoadLibraryA",    (void*)Hook_LoadLibraryA },
@@ -210,8 +265,19 @@ static InlineTarget kInline[] = {
     { "ws2_32.dll",  "getaddrinfo",     (void*)Hook_getaddrinfo },
     { "ws2_32.dll",  "GetAddrInfoW",    (void*)Hook_GetAddrInfoW },
     { "ws2_32.dll",  "gethostbyname",   (void*)Hook_gethostbyname },
+    { "ws2_32.dll",  "send",            (void*)Hook_send },
+    { "ws2_32.dll",  "sendto",          (void*)Hook_sendto },
+    { "ws2_32.dll",  "recv",            (void*)Hook_recv },
+    { "ws2_32.dll",  "recvfrom",        (void*)Hook_recvfrom },
+    { "ws2_32.dll",  "WSASend",         (void*)Hook_WSASend },
+    { "ws2_32.dll",  "WSARecv",         (void*)Hook_WSARecv },
     { "wininet.dll", "InternetConnectA",(void*)Hook_InternetConnectA },
     { "wininet.dll", "InternetConnectW",(void*)Hook_InternetConnectW },
+    { "wininet.dll", "InternetGetConnectedState",    (void*)Hook_InternetGetConnectedState },
+    { "wininet.dll", "InternetGetConnectedStateExA", (void*)Hook_InternetGetConnectedStateExA },
+    { "wininet.dll", "InternetGetConnectedStateExW", (void*)Hook_InternetGetConnectedStateExW },
+    { "wininet.dll", "InternetCheckConnectionA",     (void*)Hook_InternetCheckConnectionA },
+    { "wininet.dll", "InternetCheckConnectionW",     (void*)Hook_InternetCheckConnectionW },
     { "winhttp.dll", "WinHttpConnect",  (void*)Hook_WinHttpConnect },
 };
 
