@@ -91,11 +91,12 @@
                                         <ToggleButton Style="{StaticResource Switch}"
                                                       IsChecked="{Binding IsOffline, Mode=OneWay}"
                                                       Click="Toggle_Click" ToolTip="Offline on/off"/>
-                                        <CheckBox Content="Hard mode" IsChecked="{Binding HardMode}"
-                                                  Click="HardMode_Click"
-                                                  Foreground="{StaticResource Muted}" FontSize="11"
-                                                  Margin="0,6,0,0" HorizontalAlignment="Center"
-                                                  ToolTip="Also inject a hook into the running process. Use for programs that still get online."/>
+                                        <Button Content="▶ Start" Click="StartOffline_Click"
+                                                Style="{StaticResource Pill}" Padding="8,3"
+                                                FontSize="11" Margin="0,5,0,0"
+                                                HorizontalAlignment="Center"
+                                                Visibility="{Binding ShowStart}"
+                                                ToolTip="Launch with hooks pre-loaded — true airplane mode from the first instruction."/>
                                     </StackPanel>
                                     <Button Grid.Column="3" Content="✕" Style="{StaticResource Pill}"
                                             Padding="9,5" Background="Transparent" Foreground="{StaticResource Muted}"

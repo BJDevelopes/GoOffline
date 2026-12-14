@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media.Imaging;
 
@@ -31,14 +32,16 @@ public class AppEntry : INotifyPropertyChanged
     public bool IsOffline
     {
         get => _isOffline;
-        set { if (_isOffline != value) { _isOffline = value; Notify(); Notify(nameof(Status)); } }
+        set { if (_isOffline != value) { _isOffline = value; Notify(); Notify(nameof(Status)); Notify(nameof(ShowStart)); } }
     }
 
     public bool IsRunning
     {
         get => _isRunning;
-        set { if (_isRunning != value) { _isRunning = value; Notify(); Notify(nameof(Status)); } }
+        set { if (_isRunning != value) { _isRunning = value; Notify(); Notify(nameof(Status)); Notify(nameof(ShowStart)); } }
     }
+
+    public Visibility ShowStart => IsOffline && !IsRunning ? Visibility.Visible : Visibility.Collapsed;
 
     /// <summary>Hard mode: also inject the hook DLL to kill network calls from inside the process.</summary>
     public bool HardMode

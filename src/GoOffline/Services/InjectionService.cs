@@ -175,6 +175,69 @@ public static class InjectionService
             "nothing to hook";
     }
 
+    // --- Suspended launch (guaranteed pre-injection) ----------------------------
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool CreateProcessW(
+        string? appName, string? cmdLine, IntPtr procAttr, IntPtr threadAttr,
+        bool inherit, uint flags, IntPtr env, string? dir,
+        ref STARTUPINFOW si, out PROCESS_INFORMATION pi);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint ResumeThread(IntPtr hThread);
+
+    private const uint CREATE_SUSPENDED = 0x00000004;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFOW
+    {
+        public uint cb;
+        public string? lpReserved, lpDesktop, lpTitle;
+        public uint dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars;
+        public uint dwFillAttribute, dwFlags;
+        public ushort wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION
+    {
+        public IntPtr hProcess, hThread;
+        public int dwProcessId, dwThreadId;
+    }
+
+    /// <summary>
+    /// Start the exe in a suspended state, inject the hook DLL, then resume.
+    /// The app begins executing with all hooks already in place — no race window.
+    /// Returns the PID of the new process, or -1 on failure.
+    /// </summary>
+    public static (int pid, InjectResult result) LaunchInjected(string exePath)
+    {
+        var si = new STARTUPINFOW { cb = (uint)Marshal.SizeOf<STARTUPINFOW>() };
+        var dir = Path.GetDirectoryName(exePath);
+
+        if (!CreateProcessW(exePath, null, IntPtr.Zero, IntPtr.Zero,
+                false, CREATE_SUSPENDED, IntPtr.Zero, dir, ref si, out var pi))
+            return (-1, InjectResult.Transient);
+
+        try
+        {
+            var result = Inject(pi.dwProcessId);
+            ResumeThread(pi.hThread);
+            return (pi.dwProcessId, result);
+        }
+        catch
+        {
+            ResumeThread(pi.hThread);
+            return (pi.dwProcessId, InjectResult.Transient);
+        }
+        finally
+        {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+    }
+
     /// <summary>Inject into every running instance of exePath. Caller renders Blurb() in the UI.</summary>
     public static InjectSummary InjectAll(string exePath)
     {

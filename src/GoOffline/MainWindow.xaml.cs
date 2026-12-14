@@ -18,7 +18,7 @@ public partial class MainWindow : Window
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
     private readonly ObservableCollection<AppEntry> _apps = new();
-    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(2) };
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private bool _refreshing;
 
     public MainWindow()
@@ -177,14 +177,25 @@ public partial class MainWindow : Window
         }
     }
 
-    private void HardMode_Click(object sender, RoutedEventArgs e)
+    private void StartOffline_Click(object sender, RoutedEventArgs e)
     {
-        var cb = (CheckBox)sender;
-        var app = (AppEntry)cb.DataContext;
-        app.HardMode = cb.IsChecked == true;
-        Save();
-        if (app.IsOffline && app.HardMode)
-            SetStatus(ApplyHardMode(app).TrimStart(' ', ',', '—'));
+        var app = (AppEntry)((Button)sender).DataContext;
+        if (!app.IsOffline) return;
+
+        try
+        {
+            var (pid, result) = InjectionService.LaunchInjected(app.Path);
+            if (pid < 0)
+            {
+                SetStatus($"Couldn't start {app.Name}.");
+                return;
+            }
+            string blurb = result == InjectResult.Ok
+                ? $"{app.Name} started in airplane mode (PID {pid})."
+                : $"{app.Name} started (PID {pid}), hook: {result}.";
+            SetStatus(blurb);
+        }
+        catch (Exception ex) { SetStatus("Failed: " + ex.Message); }
     }
 
     private static string ApplyHardMode(AppEntry app)
