@@ -601,11 +601,31 @@ static LONG CALLBACK LogFault(EXCEPTION_POINTERS* e) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+// Registered first (ahead of the program's own crash reporter), so we record the fault
+// location before that reporter terminates the process. Re-asserted below.
+static PVOID g_veh;
+
+// BryanCAD/Autodesk CER registers its own vectored handler and tears the process down
+// without letting later handlers run. When we are injected at birth we may load before
+// CER, so it ends up ahead of us. Re-prepend ourselves over the first several seconds so
+// we are first in line by the time the crash happens.
+static DWORD WINAPI ReassertFaultHandler(LPVOID) {
+    for (int i = 0; i < 12; i++) {
+        Sleep(1000);
+        PVOID prev = g_veh;
+        g_veh = AddVectoredExceptionHandler(1, LogFault);
+        if (prev) RemoveVectoredExceptionHandler(prev);
+    }
+    return 0;
+}
+
 static void StartLog() {
     wchar_t exe[MAX_PATH] = L"?";
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     Log(L"hooks loaded into %s", exe);
-    AddVectoredExceptionHandler(0, LogFault);
+    g_veh = AddVectoredExceptionHandler(1, LogFault);
+    HANDLE t = CreateThread(nullptr, 0, ReassertFaultHandler, nullptr, 0, nullptr);
+    if (t) CloseHandle(t);
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
