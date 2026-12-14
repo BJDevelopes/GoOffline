@@ -6,7 +6,7 @@
 // api-set imports are caught) and GetProcAddress is hooked for dynamic lookups. The
 // real functions are never modified, so allowed traffic simply calls through.
 //
-// Every intercepted call is logged to %TEMP%\GoOffline\hook-<exe>-<pid>.log.
+// Every intercepted call is reported to GoOffline for its "Save report" button.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -28,7 +28,7 @@
 
 static HMODULE g_self;
 static wchar_t g_selfPath[MAX_PATH];
-static wchar_t g_logPath[MAX_PATH];
+#define LOG_PIPE L"\\\\.\\pipe\\GoOfflineLog"
 static LONG    g_logLines;
 static HANDLE  g_online; // signalled by GoOffline when this process is switched back online
 
@@ -40,25 +40,30 @@ static bool Offline() {
     return off;
 }
 
+// Lines go to GoOffline over a pipe, so no process ever writes a log file. SECURITY_ANONYMOUS
+// stops whoever owns the pipe from impersonating us if we are a privileged service.
 static void Log(const wchar_t* fmt, ...) {
     DWORD err = GetLastError();
-    if (g_logPath[0] && InterlockedIncrement(&g_logLines) <= 5000) {
+    if (InterlockedIncrement(&g_logLines) <= 2000) {
         wchar_t msg[700];
-        SYSTEMTIME t; GetLocalTime(&t);
-        int n = swprintf_s(msg, L"%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+        int n = swprintf_s(msg, L"%lu|", GetCurrentProcessId());
         va_list a; va_start(a, fmt);
-        _vsnwprintf_s(msg + n, 690 - n, _TRUNCATE, fmt, a);
+        _vsnwprintf_s(msg + n, 700 - n, _TRUNCATE, fmt, a);
         va_end(a);
-        wcscat_s(msg, L"\r\n");
 
         char utf8[2100];
         int len = WideCharToMultiByte(CP_UTF8, 0, msg, -1, utf8, sizeof(utf8), nullptr, nullptr);
-        HANDLE f = CreateFileW(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                               nullptr, OPEN_ALWAYS, 0, nullptr);
-        if (f != INVALID_HANDLE_VALUE) {
-            DWORD written;
-            if (len > 1) WriteFile(f, utf8, len - 1, &written, nullptr);
-            CloseHandle(f);
+        for (int attempt = 0; len > 1 && attempt < 3; ++attempt) {
+            HANDLE pipe = CreateFileW(LOG_PIPE, FILE_WRITE_DATA, 0, nullptr, OPEN_EXISTING,
+                                      SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
+            if (pipe != INVALID_HANDLE_VALUE) {
+                DWORD written;
+                WriteFile(pipe, utf8, len - 1, &written, nullptr);
+                CloseHandle(pipe);
+                break;
+            }
+            if (GetLastError() != ERROR_PIPE_BUSY) break; // GoOffline isn't listening
+            WaitNamedPipeW(LOG_PIPE, 30);
         }
     }
     SetLastError(err);
@@ -521,22 +526,6 @@ static void WatchForNewModules() {
     if (reg) reg(0, OnDllEvent, nullptr, &cookie);
 }
 
-// Temp folders are user-controllable, so an elevated or SYSTEM process must not write
-// there: a planted link would turn the log into a privileged file write.
-static bool Unprivileged() {
-    HANDLE token;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-    BYTE buf[128];
-    DWORD len = 0;
-    bool low = false;
-    if (GetTokenInformation(token, TokenIntegrityLevel, buf, sizeof(buf), &len)) {
-        PSID sid = ((TOKEN_MANDATORY_LABEL*)buf)->Label.Sid;
-        low = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1) < SECURITY_MANDATORY_HIGH_RID;
-    }
-    CloseHandle(token);
-    return low;
-}
-
 // Records where a crash happened. First-chance, so the program may still handle it.
 static LONG g_faults;
 static LONG CALLBACK LogFault(EXCEPTION_POINTERS* e) {
@@ -555,16 +544,9 @@ static LONG CALLBACK LogFault(EXCEPTION_POINTERS* e) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-static void OpenLog() {
-    if (!Unprivileged()) return;
-    wchar_t temp[MAX_PATH], exe[MAX_PATH];
-    if (!GetTempPathW(MAX_PATH, temp) || !GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
-    wchar_t* name = wcsrchr(exe, L'\\');
-    name = name ? name + 1 : exe;
-    wchar_t dir[MAX_PATH];
-    if (swprintf_s(dir, L"%sGoOffline", temp) < 0) return;
-    CreateDirectoryW(dir, nullptr);
-    _snwprintf_s(g_logPath, _TRUNCATE, L"%s\\hook-%s-%lu.log", dir, name, GetCurrentProcessId());
+static void StartLog() {
+    wchar_t exe[MAX_PATH] = L"?";
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
     Log(L"hooks loaded into %s", exe);
     AddVectoredExceptionHandler(0, LogFault);
 }
@@ -574,7 +556,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         g_self = hModule;
         DisableThreadLibraryCalls(hModule);
         GetModuleFileNameW(hModule, g_selfPath, MAX_PATH);
-        OpenLog();
+        StartLog();
         // Admins, SYSTEM and the owner may flip it; GoOffline signals it to release us.
         wchar_t name[64];
         swprintf_s(name, L"Global\\GoOffline.online.%lu", GetCurrentProcessId());

@@ -150,6 +150,13 @@ public static class InjectionService
     /// <summary>Inject the hook DLL into one PID. Never throws; returns a reason the caller can act on.</summary>
     public static InjectResult Inject(int pid)
     {
+        var result = TryInject(pid);
+        Diagnostics.Hooked(pid, result);
+        return result;
+    }
+
+    private static InjectResult TryInject(int pid)
+    {
         if (IsAppContainer(pid)) return InjectResult.Sandbox;
         if (IsProtected(pid))    return InjectResult.Protected;
 

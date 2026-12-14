@@ -10,7 +10,7 @@
     <ApplicationIcon>icon.ico</ApplicationIcon>
     <AssemblyName>GoOffline</AssemblyName>
     <RootNamespace>GoOffline</RootNamespace>
-    <Version>0.6.1</Version>
+    <Version>0.7.0</Version>
     <Product>GoOffline</Product>
   </PropertyGroup>
 

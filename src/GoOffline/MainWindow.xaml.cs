@@ -40,6 +40,7 @@ public partial class MainWindow : Window
         EmptyHint.Visibility = _apps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         InjectionService.LockHookDlls();
+        Diagnostics.Listen();
         // Lets hooks reach licensing services running as SYSTEM.
         try { System.Diagnostics.Process.EnterDebugMode(); } catch { /* not elevated */ }
         Closed += (_, _) => Release(_apps.SelectMany(a => a.ExtraBlocked));
@@ -149,6 +150,7 @@ public partial class MainWindow : Window
             if (goOffline)
             {
                 // WFP kernel-level block + DLL injection so the app sees airplane-mode errors.
+                Diagnostics.Note($"switched offline: {app.Path}");
                 var blocked = UniversalBlockService.BlockAll(app.Path);
                 int helpers = blocked.Count - 1;
                 var related = BlockRelated(app.Path, blocked);
@@ -196,7 +198,7 @@ public partial class MainWindow : Window
                 return;
             }
             string blurb = result == InjectResult.Ok
-                ? $"{app.Name} started in airplane mode. Call log: %TEMP%\\GoOffline"
+                ? $"{app.Name} started in airplane mode."
                 : $"{app.Name} started (PID {pid}), hook: {result}.";
             SetStatus(blurb);
         }
@@ -206,6 +208,7 @@ public partial class MainWindow : Window
     /// <summary>Unblock and unhook an app, keeping anything another offline app still needs.</summary>
     private void GoOnline(AppEntry app)
     {
+        Diagnostics.Note($"switched online: {app.Path}");
         var stillNeeded = _apps.Where(a => a != app && a.IsOffline)
             .SelectMany(a => a.ExtraBlocked.Append(a.Path))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -233,6 +236,7 @@ public partial class MainWindow : Window
             try { WfpService.Block(r.Path); } catch { continue; }
             blocked.Add(r.Path);
             added.Add(r);
+            Diagnostics.Note($"also offline: {r.Path} ({r.Reason})");
         }
         return added;
     }
@@ -296,6 +300,21 @@ public partial class MainWindow : Window
         catch (Exception ex) { SetStatus("Failed: " + ex.Message); return; }
         _apps.Remove(app);
         Save();
+    }
+
+    private void SaveReport_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var programs = _apps.SelectMany(a => a.ExtraBlocked
+                .Where(p => !p.Equals(a.Path, StringComparison.OrdinalIgnoreCase))
+                .Select(p => "    also blocked: " + p)
+                .Prepend($"{a.Path} (offline: {a.IsOffline}, running: {a.IsRunning})"));
+            var path = Diagnostics.Save(programs);
+            SetStatus("Report saved to your desktop.");
+            MessageBox.Show(this, "Report saved:\n\n" + path, "GoOffline");
+        }
+        catch (Exception ex) { SetStatus("Couldn't save the report: " + ex.Message); }
     }
 
     private void RestoreAll_Click(object sender, RoutedEventArgs e)
