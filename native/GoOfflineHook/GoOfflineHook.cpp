@@ -42,43 +42,59 @@ static bool Offline() {
 
 // Lines go to GoOffline over a pipe, so no process ever writes a log file. SECURITY_ANONYMOUS
 // stops whoever owns the pipe from impersonating us if we are a privileged service.
-static void WriteWithTimeout(HANDLE pipe, const char* data, DWORD size) {
+static void WriteWithTimeout(HANDLE pipe, const char* data, DWORD size, DWORD ms) {
     OVERLAPPED ov{};
     ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!ov.hEvent) return;
     DWORD written;
     // Whoever owns the pipe must not be able to stall the program by not reading.
     if (!WriteFile(pipe, data, size, nullptr, &ov) && GetLastError() == ERROR_IO_PENDING &&
-        WaitForSingleObject(ov.hEvent, 100) != WAIT_OBJECT_0) {
+        WaitForSingleObject(ov.hEvent, ms) != WAIT_OBJECT_0) {
         CancelIo(pipe);
         GetOverlappedResult(pipe, &ov, &written, TRUE);
     }
     CloseHandle(ov.hEvent);
 }
 
+// writeMs/retries are larger on the crash path: the process is dying, so a brief stall to
+// get the fault location delivered is worth more than the anti-stall protection.
+static void LogImpl(DWORD writeMs, int retries, DWORD busyWaitMs, const wchar_t* fmt, va_list a) {
+    wchar_t msg[700];
+    int n = swprintf_s(msg, L"%lu|", GetCurrentProcessId());
+    _vsnwprintf_s(msg + n, 700 - n, _TRUNCATE, fmt, a);
+
+    char utf8[2100];
+    int len = WideCharToMultiByte(CP_UTF8, 0, msg, -1, utf8, sizeof(utf8), nullptr, nullptr);
+    for (int attempt = 0; len > 1 && attempt < retries; ++attempt) {
+        HANDLE pipe = CreateFileW(LOG_PIPE, FILE_WRITE_DATA, 0, nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
+        if (pipe != INVALID_HANDLE_VALUE) {
+            WriteWithTimeout(pipe, utf8, len - 1, writeMs);
+            CloseHandle(pipe);
+            break;
+        }
+        if (GetLastError() != ERROR_PIPE_BUSY) break; // GoOffline isn't listening
+        WaitNamedPipeW(LOG_PIPE, busyWaitMs);
+    }
+}
+
 static void Log(const wchar_t* fmt, ...) {
     DWORD err = GetLastError();
     if (InterlockedIncrement(&g_logLines) <= 2000) {
-        wchar_t msg[700];
-        int n = swprintf_s(msg, L"%lu|", GetCurrentProcessId());
         va_list a; va_start(a, fmt);
-        _vsnwprintf_s(msg + n, 700 - n, _TRUNCATE, fmt, a);
+        LogImpl(100, 3, 30, fmt, a);
         va_end(a);
-
-        char utf8[2100];
-        int len = WideCharToMultiByte(CP_UTF8, 0, msg, -1, utf8, sizeof(utf8), nullptr, nullptr);
-        for (int attempt = 0; len > 1 && attempt < 3; ++attempt) {
-            HANDLE pipe = CreateFileW(LOG_PIPE, FILE_WRITE_DATA, 0, nullptr, OPEN_EXISTING,
-                                      FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
-            if (pipe != INVALID_HANDLE_VALUE) {
-                WriteWithTimeout(pipe, utf8, len - 1);
-                CloseHandle(pipe);
-                break;
-            }
-            if (GetLastError() != ERROR_PIPE_BUSY) break; // GoOffline isn't listening
-            WaitNamedPipeW(LOG_PIPE, 30);
-        }
     }
+    SetLastError(err);
+}
+
+// Used only from the fault handler: the process is about to die, so wait longer and retry
+// harder to make sure the crash location reaches GoOffline before the pipe is torn down.
+static void LogCrash(const wchar_t* fmt, ...) {
+    DWORD err = GetLastError();
+    va_list a; va_start(a, fmt);
+    LogImpl(1500, 10, 100, fmt, a);
+    va_end(a);
     SetLastError(err);
 }
 
@@ -552,7 +568,8 @@ static LONG CALLBACK LogFault(EXCEPTION_POINTERS* e) {
         if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)at, &m))
             GetModuleFileNameW(m, module, MAX_PATH);
-        Log(L"fault 0x%08X in %s +0x%IX", code, module, (size_t)((BYTE*)at - (BYTE*)m));
+        LogCrash(L"fault 0x%08X at %s +0x%IX [tid %lu]",
+                 code, module, (size_t)((BYTE*)at - (BYTE*)m), GetCurrentThreadId());
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }

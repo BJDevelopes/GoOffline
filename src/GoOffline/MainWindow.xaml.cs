@@ -273,7 +273,7 @@ public partial class MainWindow : Window
             foreach (var path in UniversalBlockService.DescendantsOf(rootPids).Values.Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 if (app.ExtraBlocked.Contains(path, StringComparer.OrdinalIgnoreCase)) continue;
-                if (UniversalBlockService.IsInfrastructure(path)) continue;
+                if (UniversalBlockService.IsInfrastructure(path, app.Path)) continue;
                 results.Add((app, path));
             }
         }

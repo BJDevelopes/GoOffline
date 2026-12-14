@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.IO;
 
 namespace GoOffline.Services;
@@ -24,29 +23,52 @@ public static class UniversalBlockService
 
     private static readonly string[] InfrastructureNames =
     {
-        "conhost.exe", "msedgewebview2.exe", "RuntimeBroker.exe",
-        "dllhost.exe", "WerFault.exe", "fontdrvhost.exe", "sihost.exe",
-        "consent.exe", "OpenWith.exe", "backgroundTaskHost.exe",
-        "smartscreen.exe", "SearchProtocolHost.exe", "SearchFilterHost.exe",
+        "conhost.exe", "RuntimeBroker.exe", "dllhost.exe", "WerFault.exe",
+        "fontdrvhost.exe", "sihost.exe", "consent.exe", "OpenWith.exe",
+        "backgroundTaskHost.exe", "smartscreen.exe",
+        "SearchProtocolHost.exe", "SearchFilterHost.exe",
     };
 
-    public static bool IsInfrastructure(string path)
+    /// <summary>
+    /// Windows/Edge helper processes that an app spawns but that aren't part of it —
+    /// console hosts, COM surrogates, the WebView2 runtime. They can't be hooked and
+    /// don't make the app's network calls, so blocking them only causes collateral damage.
+    ///
+    /// Exemption is deliberately strict: self-reported metadata (CompanyName) is spoofable
+    /// and a broad %WINDIR% match covers user-writable folders, so we only exempt a known
+    /// name running from a real, admin-only system location, and NEVER a file inside the
+    /// target app's own install folder (where a program could drop a lookalike to escape).
+    /// </summary>
+    public static bool IsInfrastructure(string path, string appExe)
     {
-        var name = Path.GetFileName(path);
+        string full;
+        try { full = Path.GetFullPath(path); } catch { return false; }
+
+        var appDir = Path.GetDirectoryName(Path.GetFullPath(appExe));
+        if (!string.IsNullOrEmpty(appDir) && Under(full, appDir)) return false;
+
+        var name = Path.GetFileName(full);
+        var sys32  = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        var sysWow = Environment.GetFolderPath(Environment.SpecialFolder.SystemX86);
+
         if (InfrastructureNames.Contains(name, StringComparer.OrdinalIgnoreCase))
-            return true;
-        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows) + Path.DirectorySeparatorChar;
-        if (path.StartsWith(windows, StringComparison.OrdinalIgnoreCase))
-            return true;
-        try
+            return Under(full, sys32) || Under(full, sysWow);
+
+        if (name.Equals("msedgewebview2.exe", StringComparison.OrdinalIgnoreCase))
         {
-            var company = FileVersionInfo.GetVersionInfo(path).CompanyName ?? "";
-            if (company.StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase))
-                return true;
+            foreach (var pf in new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 })
+            {
+                var edge = Path.Combine(Environment.GetFolderPath(pf), "Microsoft", "EdgeWebView");
+                if (Under(full, edge)) return true;
+            }
         }
-        catch { }
         return false;
     }
+
+    private static bool Under(string path, string root) =>
+        !string.IsNullOrEmpty(root) &&
+        path.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
+                        StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Every .exe under exePath's folder that we should block together with it.</summary>
     public static List<string> SiblingExes(string exePath)
@@ -100,13 +122,13 @@ public static class UniversalBlockService
     {
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { mainExe };
         foreach (var sibling in SiblingExes(mainExe))
-            if (!IsInfrastructure(sibling)) paths.Add(sibling);
+            if (!IsInfrastructure(sibling, mainExe)) paths.Add(sibling);
 
         var rootPids = ProcessService.Snapshot()
             .Where(kv => kv.Value.Equals(mainExe, StringComparison.OrdinalIgnoreCase))
             .Select(kv => kv.Key).ToList();
         foreach (var child in DescendantsOf(rootPids).Values)
-            if (!IsInfrastructure(child)) paths.Add(child);
+            if (!IsInfrastructure(child, mainExe)) paths.Add(child);
 
         foreach (var p in paths)
         {
