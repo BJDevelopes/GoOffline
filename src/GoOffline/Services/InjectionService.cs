@@ -49,7 +49,7 @@ public static class InjectionService
         IntPtr start, IntPtr param, uint flags, IntPtr tid);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(IntPtr h, uint ms);
-    [DllImport("kernel32.dll", SetLastError = true)]
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandleW(string name);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr GetProcAddress(IntPtr mod, string proc);
@@ -116,6 +116,19 @@ public static class InjectionService
         finally { CloseHandle(h); }
     }
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeThread(IntPtr thread, out uint code);
+
+    /// <summary>Tell a hooked process to behave online again (or offline). No-op if it isn't hooked.</summary>
+    public static void SetOnline(int pid, bool online)
+    {
+        if (!EventWaitHandle.TryOpenExisting($@"Global\GoOffline.online.{pid}", out var handle)) return;
+        using (handle)
+        {
+            if (online) handle.Set(); else handle.Reset();
+        }
+    }
+
     // --- Injection ---------------------------------------------------------------
 
     /// <summary>Inject the hook DLL into one PID. Never throws; returns a reason the caller can act on.</summary>
@@ -151,7 +164,11 @@ public static class InjectionService
                 return Marshal.GetLastWin32Error() == ErrorAccessDenied ? InjectResult.Protected : InjectResult.Transient;
 
             WaitForSingleObject(thread, 10000);
+            // LoadLibrary returns null when the target can't read the DLL.
+            bool loaded = GetExitCodeThread(thread, out uint module) && module != 0;
             CloseHandle(thread);
+            if (!loaded) return InjectResult.Transient;
+            SetOnline(pid, false); // re-arm a hook released earlier
             return InjectResult.Ok;
         }
         finally
@@ -206,6 +223,48 @@ public static class InjectionService
         public int dwProcessId, dwThreadId;
     }
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int pid);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool DuplicateTokenEx(IntPtr token, uint access, IntPtr attrs,
+        int impersonationLevel, int tokenType, out IntPtr newToken);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool CreateProcessWithTokenW(IntPtr token, uint logonFlags, string? appName,
+        string? cmdLine, uint flags, IntPtr env, string? dir, ref STARTUPINFOW si, out PROCESS_INFORMATION pi);
+
+    private const uint TokenDuplicate = 0x2;
+    private const uint MaximumAllowed = 0x02000000;
+
+    // GoOffline runs elevated; the target must not inherit that. Borrow the desktop shell's token.
+    private static bool CreateSuspendedAsUser(string exePath, ref STARTUPINFOW si, out PROCESS_INFORMATION pi)
+    {
+        var dir = Path.GetDirectoryName(exePath);
+        if (!Environment.IsPrivilegedProcess)
+            return CreateProcessW(exePath, null, IntPtr.Zero, IntPtr.Zero,
+                false, CREATE_SUSPENDED, IntPtr.Zero, dir, ref si, out pi);
+
+        pi = default;
+        GetWindowThreadProcessId(GetShellWindow(), out int shellPid);
+        IntPtr proc = OpenProcess(ProcessQueryInformation, false, shellPid);
+        if (proc == IntPtr.Zero) return false;
+        IntPtr token = IntPtr.Zero, primary = IntPtr.Zero;
+        try
+        {
+            return OpenProcessToken(proc, TokenDuplicate, out token)
+                && DuplicateTokenEx(token, MaximumAllowed, IntPtr.Zero, 2, 1, out primary)
+                && CreateProcessWithTokenW(primary, 0, exePath, null, CREATE_SUSPENDED,
+                       IntPtr.Zero, dir, ref si, out pi);
+        }
+        finally
+        {
+            if (primary != IntPtr.Zero) CloseHandle(primary);
+            if (token != IntPtr.Zero) CloseHandle(token);
+            CloseHandle(proc);
+        }
+    }
+
     /// <summary>
     /// Start the exe in a suspended state, inject the hook DLL, then resume.
     /// The app begins executing with all hooks already in place — no race window.
@@ -214,10 +273,8 @@ public static class InjectionService
     public static (int pid, InjectResult result) LaunchInjected(string exePath)
     {
         var si = new STARTUPINFOW { cb = (uint)Marshal.SizeOf<STARTUPINFOW>() };
-        var dir = Path.GetDirectoryName(exePath);
 
-        if (!CreateProcessW(exePath, null, IntPtr.Zero, IntPtr.Zero,
-                false, CREATE_SUSPENDED, IntPtr.Zero, dir, ref si, out var pi))
+        if (!CreateSuspendedAsUser(exePath, ref si, out var pi))
             return (-1, InjectResult.Transient);
 
         try
@@ -239,10 +296,13 @@ public static class InjectionService
     }
 
     /// <summary>Inject into every running instance of exePath. Caller renders Blurb() in the UI.</summary>
-    public static InjectSummary InjectAll(string exePath)
+    public static InjectSummary InjectAll(string exePath) => InjectAll(new[] { exePath });
+
+    public static InjectSummary InjectAll(IEnumerable<string> exePaths)
     {
+        var wanted = new HashSet<string>(exePaths, StringComparer.OrdinalIgnoreCase);
         var pids = ProcessService.Snapshot()
-            .Where(kv => kv.Value.Equals(exePath, StringComparison.OrdinalIgnoreCase))
+            .Where(kv => wanted.Contains(kv.Value))
             .Select(kv => kv.Key).ToList();
 
         var s = new InjectSummary();

@@ -1,357 +1,530 @@
-// GoOfflineHook.dll — makes network calls fail in the host process so it behaves
-// as if the adapter is unplugged. Loaded by GoOffline.exe via remote LoadLibrary.
+// GoOfflineHook.dll — makes the host process see what it would see in airplane mode:
+// name lookups fail, remote connects return WSAENETUNREACH, adapters report down,
+// while localhost and other local IPC keep working.
 //
-// Two layers, both installed on load (and after each LoadLibrary):
+// Hooking is IAT-only. Import slots are matched by resolved address (so by-ordinal and
+// api-set imports are caught) and GetProcAddress is hooked for dynamic lookups. The
+// real functions are never modified, so allowed traffic simply calls through.
 //
-//   1. IAT hook. For every loaded module we walk its import descriptors and swap
-//      the stored function pointer for a stub. Cheap, surgical, catches imports
-//      resolved at load time.
-//
-//   2. Inline hook. At the first instruction of each real target function in
-//      ws2_32/wininet/winhttp we write a short absolute jump to our stub. Catches
-//      callers that resolve the function dynamically via GetProcAddress and cache
-//      the pointer — the IAT entry is irrelevant to them.
-//
-//   Because our stubs always return an error (never resume the real function),
-//   we don't need a trampoline. The thread-suspend dance is the standard safe
-//   patch pattern: pause other threads, patch, resume.
+// Every intercepted call is logged to %TEMP%\GoOffline\hook-<exe>-<pid>.log.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
+#include <iphlpapi.h>
+#include <windns.h>
 #include <wininet.h>
-#include <winhttp.h>
+#include <objbase.h>
+#include <sddl.h>
 #include <psapi.h>
-#include <tlhelp32.h>
+#include <stdio.h>
 #include <string.h>
 
+#pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "advapi32.lib")
 
-// --- Replacement stubs -------------------------------------------------------
-// Each one mirrors the real function's signature and returns an "offline" error.
+static HMODULE g_self;
+static wchar_t g_selfPath[MAX_PATH];
+static wchar_t g_logPath[MAX_PATH];
+static LONG    g_logLines;
+static HANDLE  g_online; // signalled by GoOffline when this process is switched back online
 
-static int WINAPI Hook_connect(SOCKET, const struct sockaddr*, int) {
-    WSASetLastError(WSAENETUNREACH); return SOCKET_ERROR;
-}
-static int WINAPI Hook_WSAConnect(SOCKET, const struct sockaddr*, int,
-                                  LPWSABUF, LPWSABUF, LPQOS, LPQOS) {
-    WSASetLastError(WSAENETUNREACH); return SOCKET_ERROR;
-}
-static int WINAPI Hook_getaddrinfo(PCSTR, PCSTR, const ADDRINFOA*, PADDRINFOA*) {
-    WSASetLastError(WSAHOST_NOT_FOUND); return WSAHOST_NOT_FOUND;
-}
-static int WINAPI Hook_GetAddrInfoW(PCWSTR, PCWSTR, const ADDRINFOW*, PADDRINFOW*) {
-    WSASetLastError(WSAHOST_NOT_FOUND); return WSAHOST_NOT_FOUND;
-}
-static struct hostent* WINAPI Hook_gethostbyname(const char*) {
-    WSASetLastError(WSAHOST_NOT_FOUND); return nullptr;
-}
-static int WINAPI Hook_WSAStartup(WORD, LPWSADATA data) {
-    if (data) memset(data, 0, sizeof(*data));
-    return WSASYSNOTREADY;
-}
-static HINTERNET WINAPI Hook_InternetOpenA(LPCSTR, DWORD, LPCSTR, LPCSTR, DWORD) {
-    SetLastError(ERROR_INTERNET_DISCONNECTED); return nullptr;
-}
-static HINTERNET WINAPI Hook_InternetOpenW(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD) {
-    SetLastError(ERROR_INTERNET_DISCONNECTED); return nullptr;
-}
-static HINTERNET WINAPI Hook_InternetConnectA(HINTERNET, LPCSTR, WORD, LPCSTR, LPCSTR, DWORD, DWORD, DWORD_PTR) {
-    SetLastError(ERROR_INTERNET_DISCONNECTED); return nullptr;
-}
-static HINTERNET WINAPI Hook_InternetConnectW(HINTERNET, LPCWSTR, WORD, LPCWSTR, LPCWSTR, DWORD, DWORD, DWORD_PTR) {
-    SetLastError(ERROR_INTERNET_DISCONNECTED); return nullptr;
-}
-static HINTERNET WINAPI Hook_WinHttpOpen(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD) {
-    SetLastError(ERROR_WINHTTP_CANNOT_CONNECT); return nullptr;
-}
-static HINTERNET WINAPI Hook_WinHttpConnect(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD) {
-    SetLastError(ERROR_WINHTTP_CANNOT_CONNECT); return nullptr;
+static bool Offline() {
+    if (!g_online) return true;
+    DWORD err = GetLastError();
+    bool off = WaitForSingleObject(g_online, 0) != WAIT_OBJECT_0;
+    SetLastError(err);
+    return off;
 }
 
-// Network-availability checks — the license manager likely calls these before connecting.
-// Return FALSE/"not connected" so the app takes its offline code path.
-static BOOL WINAPI Hook_InternetGetConnectedState(LPDWORD flags, DWORD) {
-    if (flags) *flags = 0;
-    SetLastError(ERROR_INTERNET_DISCONNECTED);
+static void Log(const wchar_t* fmt, ...) {
+    DWORD err = GetLastError();
+    if (g_logPath[0] && InterlockedIncrement(&g_logLines) <= 5000) {
+        wchar_t msg[700];
+        SYSTEMTIME t; GetLocalTime(&t);
+        int n = swprintf_s(msg, L"%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+        va_list a; va_start(a, fmt);
+        _vsnwprintf_s(msg + n, 690 - n, _TRUNCATE, fmt, a);
+        va_end(a);
+        wcscat_s(msg, L"\r\n");
+
+        char utf8[2100];
+        int len = WideCharToMultiByte(CP_UTF8, 0, msg, -1, utf8, sizeof(utf8), nullptr, nullptr);
+        HANDLE f = CreateFileW(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_ALWAYS, 0, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD written;
+            if (len > 1) WriteFile(f, utf8, len - 1, &written, nullptr);
+            CloseHandle(f);
+        }
+    }
+    SetLastError(err);
+}
+
+// --- What counts as local ----------------------------------------------------
+
+static bool IsLocalAddr(const sockaddr* a) {
+    if (!a || !Offline()) return true;
+    if (a->sa_family == AF_INET) {
+        const BYTE* b = (const BYTE*)&((const sockaddr_in*)a)->sin_addr;
+        return b[0] == 127;
+    }
+    if (a->sa_family == AF_INET6) {
+        const in6_addr* v6 = &((const sockaddr_in6*)a)->sin6_addr;
+        if (IN6_IS_ADDR_LOOPBACK(v6)) return true;
+        return IN6_IS_ADDR_V4MAPPED(v6) && v6->u.Byte[12] == 127;
+    }
+    return true; // AF_UNIX, Bluetooth, Hyper-V sockets: unaffected by airplane mode
+}
+
+// Names Windows can still resolve with no network: IP literals, localhost, this PC.
+static bool IsLocalName(const wchar_t* n) {
+    if (!n || !*n || !Offline()) return true;
+    in_addr v4; in6_addr v6;
+    if (InetPtonW(AF_INET, n, &v4) == 1 || InetPtonW(AF_INET6, n, &v6) == 1) return true;
+    if (!_wcsicmp(n, L"localhost") || !_wcsicmp(n, L"localhost.")) return true;
+    wchar_t host[256]; DWORD len = 256;
+    if (GetComputerNameExW(ComputerNameDnsHostname, host, &len) && !_wcsicmp(n, host)) return true;
+    return false;
+}
+
+static const wchar_t* Widen(const char* s, wchar_t (&buf)[512]) {
+    if (!s) return nullptr;
+    if (!MultiByteToWideChar(CP_UTF8, 0, s, -1, buf, 512)) buf[0] = 0;
+    return buf;
+}
+
+static void LogAddr(const wchar_t* what, const sockaddr* a) {
+    wchar_t ip[64] = L"?"; int port = 0;
+    if (a && a->sa_family == AF_INET) {
+        auto s = (const sockaddr_in*)a;
+        InetNtopW(AF_INET, &s->sin_addr, ip, 64); port = ntohs(s->sin_port);
+    } else if (a && a->sa_family == AF_INET6) {
+        auto s = (const sockaddr_in6*)a;
+        InetNtopW(AF_INET6, &s->sin6_addr, ip, 64); port = ntohs(s->sin6_port);
+    }
+    Log(L"%s blocked: %s port %d", what, ip, port);
+}
+
+// --- Real functions ----------------------------------------------------------
+
+#define REAL(name) static decltype(&name) Real_##name
+REAL(connect);           REAL(WSAConnect);        REAL(sendto);          REAL(WSASendTo);
+REAL(WSAIoctl);          REAL(getaddrinfo);       REAL(GetAddrInfoW);    REAL(GetAddrInfoExA);
+REAL(GetAddrInfoExW);    REAL(gethostbyname);     REAL(WSAConnectByNameA); REAL(WSAConnectByNameW);
+REAL(DnsQuery_A);        REAL(DnsQuery_W);        REAL(DnsQuery_UTF8);   REAL(DnsQueryEx);
+REAL(GetAdaptersAddresses); REAL(InternetGetConnectedState);
+REAL(InternetGetConnectedStateExA); REAL(InternetGetConnectedStateExW);
+REAL(InternetCheckConnectionA); REAL(InternetCheckConnectionW);
+static BOOL (WINAPI *Real_IsNetworkAlive)(LPDWORD);
+static LPFN_CONNECTEX Real_ConnectEx;
+
+// --- Sockets -----------------------------------------------------------------
+
+static int Unreachable(const wchar_t* what, const sockaddr* a) {
+    LogAddr(what, a);
+    WSASetLastError(WSAENETUNREACH);
+    return SOCKET_ERROR;
+}
+
+static int WSAAPI Hook_connect(SOCKET s, const sockaddr* a, int len) {
+    return IsLocalAddr(a) ? Real_connect(s, a, len) : Unreachable(L"connect", a);
+}
+static int WSAAPI Hook_WSAConnect(SOCKET s, const sockaddr* a, int len, LPWSABUF in, LPWSABUF out, LPQOS sq, LPQOS gq) {
+    return IsLocalAddr(a) ? Real_WSAConnect(s, a, len, in, out, sq, gq) : Unreachable(L"WSAConnect", a);
+}
+static int WSAAPI Hook_sendto(SOCKET s, const char* buf, int len, int flags, const sockaddr* to, int tolen) {
+    return IsLocalAddr(to) ? Real_sendto(s, buf, len, flags, to, tolen) : Unreachable(L"sendto", to);
+}
+static int WSAAPI Hook_WSASendTo(SOCKET s, LPWSABUF bufs, DWORD n, LPDWORD sent, DWORD flags, const sockaddr* to,
+                                 int tolen, LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_ROUTINE cr) {
+    return IsLocalAddr(to) ? Real_WSASendTo(s, bufs, n, sent, flags, to, tolen, ov, cr) : Unreachable(L"WSASendTo", to);
+}
+static BOOL PASCAL Hook_ConnectEx(SOCKET s, const sockaddr* a, int len, PVOID data, DWORD n, LPDWORD sent, LPOVERLAPPED ov) {
+    if (IsLocalAddr(a)) return Real_ConnectEx(s, a, len, data, n, sent, ov);
+    Unreachable(L"ConnectEx", a);
     return FALSE;
 }
-static BOOL WINAPI Hook_InternetGetConnectedStateExA(LPDWORD flags, LPSTR, DWORD, DWORD) {
-    if (flags) *flags = 0;
-    SetLastError(ERROR_INTERNET_DISCONNECTED);
-    return FALSE;
-}
-static BOOL WINAPI Hook_InternetGetConnectedStateExW(LPDWORD flags, LPWSTR, DWORD, DWORD) {
-    if (flags) *flags = 0;
-    SetLastError(ERROR_INTERNET_DISCONNECTED);
-    return FALSE;
-}
-static BOOL WINAPI Hook_InternetCheckConnectionA(LPCSTR, DWORD, DWORD) {
-    SetLastError(ERROR_INTERNET_DISCONNECTED); return FALSE;
-}
-static BOOL WINAPI Hook_InternetCheckConnectionW(LPCWSTR, DWORD, DWORD) {
-    SetLastError(ERROR_INTERNET_DISCONNECTED); return FALSE;
+// ConnectEx is only handed out through WSAIoctl, so swap the pointer on the way back.
+static int WSAAPI Hook_WSAIoctl(SOCKET s, DWORD code, LPVOID in, DWORD cbIn, LPVOID out, DWORD cbOut,
+                                LPDWORD ret, LPWSAOVERLAPPED ov, LPWSAOVERLAPPED_COMPLETION_ROUTINE cr) {
+    int r = Real_WSAIoctl(s, code, in, cbIn, out, cbOut, ret, ov, cr);
+    static const GUID connectEx = WSAID_CONNECTEX;
+    if (r == 0 && code == SIO_GET_EXTENSION_FUNCTION_POINTER && in && cbIn >= sizeof(GUID) &&
+        out && cbOut >= sizeof(void*) && IsEqualGUID(*(const GUID*)in, connectEx)) {
+        Real_ConnectEx = *(LPFN_CONNECTEX*)out;
+        *(LPFN_CONNECTEX*)out = Hook_ConnectEx;
+    }
+    return r;
 }
 
-// Low-level send/recv — catch apps that skip connect() (UDP) or use raw sockets.
-static int WINAPI Hook_send(SOCKET, const char*, int, int) {
-    WSASetLastError(WSAENETUNREACH); return SOCKET_ERROR;
-}
-static int WINAPI Hook_sendto(SOCKET, const char*, int, int, const struct sockaddr*, int) {
-    WSASetLastError(WSAENETUNREACH); return SOCKET_ERROR;
-}
-static int WINAPI Hook_recv(SOCKET, char*, int, int) {
-    WSASetLastError(WSAENETUNREACH); return SOCKET_ERROR;
-}
-static int WINAPI Hook_recvfrom(SOCKET, char*, int, int, struct sockaddr*, int*) {
-    WSASetLastError(WSAENETUNREACH); return SOCKET_ERROR;
-}
-static int WINAPI Hook_WSASend(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE) {
-    WSASetLastError(WSAENETUNREACH); return SOCKET_ERROR;
-}
-static int WINAPI Hook_WSARecv(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE) {
-    WSASetLastError(WSAENETUNREACH); return SOCKET_ERROR;
+// --- Name resolution ---------------------------------------------------------
+
+static bool Refuse(const wchar_t* what, const wchar_t* name) {
+    if (IsLocalName(name)) return false;
+    Log(L"%s blocked: %s", what, name);
+    WSASetLastError(WSAHOST_NOT_FOUND);
+    return true;
 }
 
-// Forward-decl so the LoadLibrary hooks can call the installer.
+static INT WSAAPI Hook_getaddrinfo(PCSTR node, PCSTR svc, const ADDRINFOA* hints, PADDRINFOA* res) {
+    wchar_t w[512];
+    if (Refuse(L"getaddrinfo", Widen(node, w))) return WSAHOST_NOT_FOUND;
+    return Real_getaddrinfo(node, svc, hints, res);
+}
+static INT WSAAPI Hook_GetAddrInfoW(PCWSTR node, PCWSTR svc, const ADDRINFOW* hints, PADDRINFOW* res) {
+    if (Refuse(L"GetAddrInfoW", node)) return WSAHOST_NOT_FOUND;
+    return Real_GetAddrInfoW(node, svc, hints, res);
+}
+static INT WSAAPI Hook_GetAddrInfoExA(PCSTR node, PCSTR svc, DWORD ns, LPGUID id, const ADDRINFOEXA* hints,
+        PADDRINFOEXA* res, timeval* to, LPOVERLAPPED ov, LPLOOKUPSERVICE_COMPLETION_ROUTINE cr, LPHANDLE h) {
+    wchar_t w[512];
+    if (Refuse(L"GetAddrInfoExA", Widen(node, w))) return WSAHOST_NOT_FOUND;
+    return Real_GetAddrInfoExA(node, svc, ns, id, hints, res, to, ov, cr, h);
+}
+static INT WSAAPI Hook_GetAddrInfoExW(PCWSTR node, PCWSTR svc, DWORD ns, LPGUID id, const ADDRINFOEXW* hints,
+        PADDRINFOEXW* res, timeval* to, LPOVERLAPPED ov, LPLOOKUPSERVICE_COMPLETION_ROUTINE cr, LPHANDLE h) {
+    if (Refuse(L"GetAddrInfoExW", node)) return WSAHOST_NOT_FOUND;
+    return Real_GetAddrInfoExW(node, svc, ns, id, hints, res, to, ov, cr, h);
+}
+static hostent* WSAAPI Hook_gethostbyname(const char* name) {
+    wchar_t w[512];
+    if (Refuse(L"gethostbyname", Widen(name, w))) return nullptr;
+    return Real_gethostbyname(name);
+}
+static BOOL PASCAL Hook_WSAConnectByNameA(SOCKET s, LPCSTR node, LPCSTR svc, LPDWORD ll, LPSOCKADDR la,
+        LPDWORD rl, LPSOCKADDR ra, const timeval* to, LPWSAOVERLAPPED ov) {
+    wchar_t w[512];
+    if (Refuse(L"WSAConnectByNameA", Widen(node, w))) return FALSE;
+    return Real_WSAConnectByNameA(s, node, svc, ll, la, rl, ra, to, ov);
+}
+static BOOL PASCAL Hook_WSAConnectByNameW(SOCKET s, LPWSTR node, LPWSTR svc, LPDWORD ll, LPSOCKADDR la,
+        LPDWORD rl, LPSOCKADDR ra, const timeval* to, LPWSAOVERLAPPED ov) {
+    if (Refuse(L"WSAConnectByNameW", node)) return FALSE;
+    return Real_WSAConnectByNameW(s, node, svc, ll, la, rl, ra, to, ov);
+}
+static DNS_STATUS WINAPI Hook_DnsQuery_A(PCSTR n, WORD type, DWORD opt, PVOID extra, PDNS_RECORD* res, PVOID* rsv) {
+    wchar_t w[512];
+    if (Refuse(L"DnsQuery_A", Widen(n, w))) return DNS_ERROR_RCODE_NAME_ERROR;
+    return Real_DnsQuery_A(n, type, opt, extra, res, rsv);
+}
+static DNS_STATUS WINAPI Hook_DnsQuery_UTF8(PCSTR n, WORD type, DWORD opt, PVOID extra, PDNS_RECORD* res, PVOID* rsv) {
+    wchar_t w[512];
+    if (Refuse(L"DnsQuery_UTF8", Widen(n, w))) return DNS_ERROR_RCODE_NAME_ERROR;
+    return Real_DnsQuery_UTF8(n, type, opt, extra, res, rsv);
+}
+static DNS_STATUS WINAPI Hook_DnsQuery_W(PCWSTR n, WORD type, DWORD opt, PVOID extra, PDNS_RECORD* res, PVOID* rsv) {
+    if (Refuse(L"DnsQuery_W", n)) return DNS_ERROR_RCODE_NAME_ERROR;
+    return Real_DnsQuery_W(n, type, opt, extra, res, rsv);
+}
+static DNS_STATUS WINAPI Hook_DnsQueryEx(PDNS_QUERY_REQUEST req, PDNS_QUERY_RESULT res, PDNS_QUERY_CANCEL cancel) {
+    if (req && Refuse(L"DnsQueryEx", req->QueryName)) return DNS_ERROR_RCODE_NAME_ERROR;
+    return Real_DnsQueryEx(req, res, cancel);
+}
+
+// --- "Am I online?" checks ---------------------------------------------------
+
+static ULONG WINAPI Hook_GetAdaptersAddresses(ULONG family, ULONG flags, PVOID rsv, PIP_ADAPTER_ADDRESSES a, PULONG size) {
+    ULONG r = Real_GetAdaptersAddresses(family, flags, rsv, a, size);
+    if (r == ERROR_SUCCESS && Offline()) {
+        for (; a; a = a->Next)
+            if (a->IfType != IF_TYPE_SOFTWARE_LOOPBACK) a->OperStatus = IfOperStatusDown;
+        Log(L"GetAdaptersAddresses: reported adapters down");
+    }
+    return r;
+}
+struct ConnectivityHint { int level, cost; BOOLEAN approachingLimit, overLimit, roaming; };
+static DWORD (WINAPI *Real_GetNetworkConnectivityHint)(ConnectivityHint*);
+static DWORD WINAPI Hook_GetNetworkConnectivityHint(ConnectivityHint* h) {
+    if (!Offline()) return Real_GetNetworkConnectivityHint(h);
+    if (!h) return ERROR_INVALID_PARAMETER;
+    memset(h, 0, sizeof(*h));
+    h->level = 1; // NetworkConnectivityLevelHintNone
+    Log(L"GetNetworkConnectivityHint: reported no connectivity");
+    return NO_ERROR;
+}
+static BOOL WINAPI Hook_IsNetworkAlive(LPDWORD flags) {
+    if (!Offline()) return Real_IsNetworkAlive(flags);
+    if (flags) *flags = 0;
+    Log(L"IsNetworkAlive: reported offline");
+    SetLastError(ERROR_SUCCESS);
+    return FALSE;
+}
+static BOOL ReportOffline(LPDWORD flags) {
+    if (flags) *flags = INTERNET_CONNECTION_OFFLINE;
+    Log(L"InternetGetConnectedState: reported offline");
+    return FALSE;
+}
+static BOOL WINAPI Hook_InternetGetConnectedState(LPDWORD flags, DWORD rsv) {
+    return Offline() ? ReportOffline(flags) : Real_InternetGetConnectedState(flags, rsv);
+}
+static BOOL WINAPI Hook_InternetGetConnectedStateExA(LPDWORD flags, LPSTR name, DWORD cch, DWORD rsv) {
+    if (!Offline()) return Real_InternetGetConnectedStateExA(flags, name, cch, rsv);
+    if (name && cch) *name = 0;
+    return ReportOffline(flags);
+}
+static BOOL WINAPI Hook_InternetGetConnectedStateExW(LPDWORD flags, LPWSTR name, DWORD cch, DWORD rsv) {
+    if (!Offline()) return Real_InternetGetConnectedStateExW(flags, name, cch, rsv);
+    if (name && cch) *name = 0;
+    return ReportOffline(flags);
+}
+static BOOL WINAPI Hook_InternetCheckConnectionA(LPCSTR url, DWORD flags, DWORD rsv) {
+    if (!Offline()) return Real_InternetCheckConnectionA(url, flags, rsv);
+    Log(L"InternetCheckConnectionA: reported offline");
+    SetLastError(ERROR_INTERNET_CANNOT_CONNECT); return FALSE;
+}
+static BOOL WINAPI Hook_InternetCheckConnectionW(LPCWSTR url, DWORD flags, DWORD rsv) {
+    if (!Offline()) return Real_InternetCheckConnectionW(url, flags, rsv);
+    Log(L"InternetCheckConnectionW: reported offline");
+    SetLastError(ERROR_INTERNET_CANNOT_CONNECT); return FALSE;
+}
+
+// Network List Manager (COM): patch the answers on the object's vtable.
+typedef HRESULT (STDMETHODCALLTYPE *NlmBool)(void*, VARIANT_BOOL*);
+typedef HRESULT (STDMETHODCALLTYPE *NlmState)(void*, int*);
+static NlmBool  Real_NlmInternet, Real_NlmConnected;
+static NlmState Real_NlmConnectivity;
+static HRESULT Nlm_False(VARIANT_BOOL* v) {
+    if (!v) return E_POINTER;
+    *v = VARIANT_FALSE; Log(L"NetworkListManager: reported not connected"); return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE Nlm_Internet(void* self, VARIANT_BOOL* v) {
+    return Offline() ? Nlm_False(v) : Real_NlmInternet(self, v);
+}
+static HRESULT STDMETHODCALLTYPE Nlm_Connected(void* self, VARIANT_BOOL* v) {
+    return Offline() ? Nlm_False(v) : Real_NlmConnected(self, v);
+}
+static HRESULT STDMETHODCALLTYPE Nlm_Disconnected(void* self, int* v) {
+    if (!Offline()) return Real_NlmConnectivity(self, v);
+    if (!v) return E_POINTER;
+    *v = 0; Log(L"NetworkListManager: reported disconnected"); return S_OK;
+}
+
+static void WriteSlot(void** slot, void* value) {
+    DWORD old;
+    if (*slot != value && VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) {
+        *slot = value;
+        VirtualProtect(slot, sizeof(void*), old, &old);
+    }
+}
+
+static decltype(&CoCreateInstance) Real_CoCreateInstance;
+static HRESULT WINAPI Hook_CoCreateInstance(REFCLSID clsid, LPUNKNOWN outer, DWORD ctx, REFIID iid, LPVOID* out) {
+    HRESULT hr = Real_CoCreateInstance(clsid, outer, ctx, iid, out);
+    static const GUID managerClass = { 0xdcb00c01, 0x570f, 0x4a9b, { 0x8d,0x69,0x19,0x9f,0xdb,0xa5,0x72,0x3b } };
+    static const GUID managerIface = { 0xdcb00000, 0x570f, 0x4a9b, { 0x8d,0x69,0x19,0x9f,0xdb,0xa5,0x72,0x3b } };
+    if (SUCCEEDED(hr) && out && *out && IsEqualGUID(clsid, managerClass)) {
+        IUnknown* mgr = nullptr;
+        if (SUCCEEDED(((IUnknown*)*out)->QueryInterface(managerIface, (void**)&mgr))) {
+            void** vt = *(void***)mgr;
+            if (!Real_NlmConnectivity) {
+                Real_NlmInternet     = (NlmBool)vt[11];
+                Real_NlmConnected    = (NlmBool)vt[12];
+                Real_NlmConnectivity = (NlmState)vt[13];
+            }
+            WriteSlot(&vt[11], (void*)Nlm_Internet);     // IsConnectedToInternet
+            WriteSlot(&vt[12], (void*)Nlm_Connected);    // IsConnected
+            WriteSlot(&vt[13], (void*)Nlm_Disconnected); // GetConnectivity
+            mgr->Release();
+        }
+    }
+    return hr;
+}
+
+// --- Child processes: hook helpers before they run ---------------------------
+
+static void InjectChild(HANDLE proc) {
+    BOOL mine = FALSE, theirs = FALSE;
+    IsWow64Process(GetCurrentProcess(), &mine);
+    IsWow64Process(proc, &theirs);
+    if (mine != theirs) { Log(L"child has a different bitness, not hooked"); return; }
+
+    SIZE_T size = (wcslen(g_selfPath) + 1) * sizeof(wchar_t);
+    void* mem = VirtualAllocEx(proc, nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) return;
+    if (WriteProcessMemory(proc, mem, g_selfPath, size, nullptr)) {
+        auto load = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW");
+        HANDLE t = CreateRemoteThread(proc, nullptr, 0, load, mem, 0, nullptr);
+        if (!t) Log(L"could not hook child (error %lu)", GetLastError());
+        else {
+            if (WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) { CloseHandle(t); return; }
+            CloseHandle(t);
+        }
+    }
+    VirtualFreeEx(proc, mem, 0, MEM_RELEASE);
+}
+
+static decltype(&CreateProcessW) Real_CreateProcessW;
+static decltype(&CreateProcessA) Real_CreateProcessA;
+
+static void AfterCreate(LPPROCESS_INFORMATION pi, DWORD flags) {
+    Log(L"child process %lu started", pi->dwProcessId);
+    if (Offline()) InjectChild(pi->hProcess);
+    if (!(flags & CREATE_SUSPENDED)) ResumeThread(pi->hThread);
+}
+
+static BOOL WINAPI Hook_CreateProcessW(LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta,
+        BOOL inherit, DWORD flags, LPVOID env, LPCWSTR dir, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
+    BOOL ok = Real_CreateProcessW(app, cmd, pa, ta, inherit, flags | CREATE_SUSPENDED, env, dir, si, pi);
+    if (ok) AfterCreate(pi, flags);
+    return ok;
+}
+static BOOL WINAPI Hook_CreateProcessA(LPCSTR app, LPSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta,
+        BOOL inherit, DWORD flags, LPVOID env, LPCSTR dir, LPSTARTUPINFOA si, LPPROCESS_INFORMATION pi) {
+    BOOL ok = Real_CreateProcessA(app, cmd, pa, ta, inherit, flags | CREATE_SUSPENDED, env, dir, si, pi);
+    if (ok) AfterCreate(pi, flags);
+    return ok;
+}
+
+// --- Loader ------------------------------------------------------------------
+
 static void PatchAllModules();
 
-typedef HMODULE (WINAPI *LoadLibraryA_t)(LPCSTR);
-typedef HMODULE (WINAPI *LoadLibraryW_t)(LPCWSTR);
-typedef HMODULE (WINAPI *LoadLibraryExA_t)(LPCSTR, HANDLE, DWORD);
-typedef HMODULE (WINAPI *LoadLibraryExW_t)(LPCWSTR, HANDLE, DWORD);
-static LoadLibraryA_t   Real_LoadLibraryA   = LoadLibraryA;
-static LoadLibraryW_t   Real_LoadLibraryW   = LoadLibraryW;
-static LoadLibraryExA_t Real_LoadLibraryExA = LoadLibraryExA;
-static LoadLibraryExW_t Real_LoadLibraryExW = LoadLibraryExW;
+static decltype(&LoadLibraryA)   Real_LoadLibraryA;
+static decltype(&LoadLibraryW)   Real_LoadLibraryW;
+static decltype(&LoadLibraryExA) Real_LoadLibraryExA;
+static decltype(&LoadLibraryExW) Real_LoadLibraryExW;
+static decltype(&GetProcAddress) Real_GetProcAddress;
 
-// Forward decl for the inline installer, so these can call it after a new DLL loads.
-static void InstallInlineHooks();
+static HMODULE AfterLoad(HMODULE h) {
+    if (h) { DWORD err = GetLastError(); PatchAllModules(); SetLastError(err); }
+    return h;
+}
+static HMODULE WINAPI Hook_LoadLibraryA(LPCSTR n)                       { return AfterLoad(Real_LoadLibraryA(n)); }
+static HMODULE WINAPI Hook_LoadLibraryW(LPCWSTR n)                      { return AfterLoad(Real_LoadLibraryW(n)); }
+static HMODULE WINAPI Hook_LoadLibraryExA(LPCSTR n, HANDLE f, DWORD g)  { return AfterLoad(Real_LoadLibraryExA(n, f, g)); }
+static HMODULE WINAPI Hook_LoadLibraryExW(LPCWSTR n, HANDLE f, DWORD g) { return AfterLoad(Real_LoadLibraryExW(n, f, g)); }
+static FARPROC WINAPI Hook_GetProcAddress(HMODULE m, LPCSTR name);
 
-static void AfterLoad() { PatchAllModules(); InstallInlineHooks(); }
+// --- Hook table --------------------------------------------------------------
 
-static HMODULE WINAPI Hook_LoadLibraryA(LPCSTR n)                       { HMODULE h = Real_LoadLibraryA(n);       if (h) AfterLoad(); return h; }
-static HMODULE WINAPI Hook_LoadLibraryW(LPCWSTR n)                      { HMODULE h = Real_LoadLibraryW(n);       if (h) AfterLoad(); return h; }
-static HMODULE WINAPI Hook_LoadLibraryExA(LPCSTR n, HANDLE f, DWORD g)  { HMODULE h = Real_LoadLibraryExA(n,f,g); if (h) AfterLoad(); return h; }
-static HMODULE WINAPI Hook_LoadLibraryExW(LPCWSTR n, HANDLE f, DWORD g) { HMODULE h = Real_LoadLibraryExW(n,f,g); if (h) AfterLoad(); return h; }
-
-// --- IAT patch table ---------------------------------------------------------
-struct HookEntry {
-    const char* dllName;   // which import module (case-insensitive match on filename)
-    const char* funcName;  // which exported name
-    void*       replacement;
+struct Hook {
+    const wchar_t* dll;
+    const char*    func;
+    void*          replacement;
+    void**         real;   // where to store the original, if the stub calls through
+    void*          target; // resolved once the DLL is loaded
 };
 
-static const HookEntry kHooks[] = {
-    { "ws2_32.dll",  "connect",         (void*)Hook_connect },
-    { "ws2_32.dll",  "WSAConnect",      (void*)Hook_WSAConnect },
-    { "ws2_32.dll",  "getaddrinfo",     (void*)Hook_getaddrinfo },
-    { "ws2_32.dll",  "GetAddrInfoW",    (void*)Hook_GetAddrInfoW },
-    { "ws2_32.dll",  "gethostbyname",   (void*)Hook_gethostbyname },
-    { "ws2_32.dll",  "WSAStartup",      (void*)Hook_WSAStartup },
-    { "ws2_32.dll",  "send",            (void*)Hook_send },
-    { "ws2_32.dll",  "sendto",          (void*)Hook_sendto },
-    { "ws2_32.dll",  "recv",            (void*)Hook_recv },
-    { "ws2_32.dll",  "recvfrom",        (void*)Hook_recvfrom },
-    { "ws2_32.dll",  "WSASend",         (void*)Hook_WSASend },
-    { "ws2_32.dll",  "WSARecv",         (void*)Hook_WSARecv },
-    { "wininet.dll", "InternetOpenA",   (void*)Hook_InternetOpenA },
-    { "wininet.dll", "InternetOpenW",   (void*)Hook_InternetOpenW },
-    { "wininet.dll", "InternetConnectA",(void*)Hook_InternetConnectA },
-    { "wininet.dll", "InternetConnectW",(void*)Hook_InternetConnectW },
-    { "wininet.dll", "InternetGetConnectedState",   (void*)Hook_InternetGetConnectedState },
-    { "wininet.dll", "InternetGetConnectedStateExA", (void*)Hook_InternetGetConnectedStateExA },
-    { "wininet.dll", "InternetGetConnectedStateExW", (void*)Hook_InternetGetConnectedStateExW },
-    { "wininet.dll", "InternetCheckConnectionA",     (void*)Hook_InternetCheckConnectionA },
-    { "wininet.dll", "InternetCheckConnectionW",     (void*)Hook_InternetCheckConnectionW },
-    { "winhttp.dll", "WinHttpOpen",     (void*)Hook_WinHttpOpen },
-    { "winhttp.dll", "WinHttpConnect",  (void*)Hook_WinHttpConnect },
-    { "kernel32.dll","LoadLibraryA",    (void*)Hook_LoadLibraryA },
-    { "kernel32.dll","LoadLibraryW",    (void*)Hook_LoadLibraryW },
-    { "kernel32.dll","LoadLibraryExA",  (void*)Hook_LoadLibraryExA },
-    { "kernel32.dll","LoadLibraryExW",  (void*)Hook_LoadLibraryExW },
+#define PASS(dll, name)          { dll, #name, (void*)Hook_##name, (void**)&Real_##name, nullptr }
+
+static Hook g_hooks[] = {
+    PASS(L"ws2_32.dll", connect),          PASS(L"ws2_32.dll", WSAConnect),
+    PASS(L"ws2_32.dll", sendto),           PASS(L"ws2_32.dll", WSASendTo),
+    PASS(L"ws2_32.dll", WSAIoctl),         PASS(L"ws2_32.dll", getaddrinfo),
+    PASS(L"ws2_32.dll", GetAddrInfoW),     PASS(L"ws2_32.dll", GetAddrInfoExA),
+    PASS(L"ws2_32.dll", GetAddrInfoExW),   PASS(L"ws2_32.dll", gethostbyname),
+    PASS(L"ws2_32.dll", WSAConnectByNameA), PASS(L"ws2_32.dll", WSAConnectByNameW),
+    PASS(L"dnsapi.dll", DnsQuery_A),       PASS(L"dnsapi.dll", DnsQuery_W),
+    PASS(L"dnsapi.dll", DnsQuery_UTF8),    PASS(L"dnsapi.dll", DnsQueryEx),
+    PASS(L"iphlpapi.dll", GetAdaptersAddresses),
+    PASS(L"iphlpapi.dll", GetNetworkConnectivityHint),
+    PASS(L"sensapi.dll", IsNetworkAlive),
+    PASS(L"wininet.dll", InternetGetConnectedState),
+    PASS(L"wininet.dll", InternetGetConnectedStateExA),
+    PASS(L"wininet.dll", InternetGetConnectedStateExW),
+    PASS(L"wininet.dll", InternetCheckConnectionA),
+    PASS(L"wininet.dll", InternetCheckConnectionW),
+    PASS(L"combase.dll", CoCreateInstance),
+    // kernel32 and kernelbase export distinct addresses; match both.
+    PASS(L"kernel32.dll", CreateProcessW), PASS(L"kernelbase.dll", CreateProcessW),
+    PASS(L"kernel32.dll", CreateProcessA), PASS(L"kernelbase.dll", CreateProcessA),
+    PASS(L"kernel32.dll", LoadLibraryA),   PASS(L"kernelbase.dll", LoadLibraryA),
+    PASS(L"kernel32.dll", LoadLibraryW),   PASS(L"kernelbase.dll", LoadLibraryW),
+    PASS(L"kernel32.dll", LoadLibraryExA), PASS(L"kernelbase.dll", LoadLibraryExA),
+    PASS(L"kernel32.dll", LoadLibraryExW), PASS(L"kernelbase.dll", LoadLibraryExW),
+    PASS(L"kernel32.dll", GetProcAddress), PASS(L"kernelbase.dll", GetProcAddress),
 };
 
-static bool EqualIgnoreCase(const char* a, const char* b) {
-    while (*a && *b) {
-        char ca = (*a >= 'A' && *a <= 'Z') ? *a + 32 : *a;
-        char cb = (*b >= 'A' && *b <= 'Z') ? *b + 32 : *b;
-        if (ca != cb) return false;
-        ++a; ++b;
+static void ResolveTargets() {
+    for (auto& h : g_hooks) {
+        if (h.target) continue;
+        HMODULE m = GetModuleHandleW(h.dll);
+        if (!m) continue;
+        void* fn = (void*)GetProcAddress(m, h.func);
+        if (!fn) continue;
+        if (h.real && !*h.real) *h.real = fn;
+        h.target = fn;
     }
-    return *a == *b;
+}
+
+static void* Replacement(void* fn) {
+    for (auto& h : g_hooks)
+        if (h.target == fn) return h.replacement;
+    return nullptr;
+}
+
+static FARPROC WINAPI Hook_GetProcAddress(HMODULE m, LPCSTR name) {
+    FARPROC fn = Real_GetProcAddress(m, name);
+    if (!fn) return fn;
+    void* r = Replacement((void*)fn);
+    if (!r) {
+        // The DLL may have been loaded by a path we don't see; resolve and look again.
+        DWORD err = GetLastError(); ResolveTargets(); SetLastError(err);
+        r = Replacement((void*)fn);
+    }
+    return r ? (FARPROC)r : fn;
 }
 
 static void PatchModule(HMODULE mod) {
-    if (!mod) return;
-    BYTE* base = (BYTE*)mod;
-    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
-    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    if (!mod || mod == g_self || mod == GetModuleHandleW(L"kernel32.dll") ||
+        mod == GetModuleHandleW(L"kernelbase.dll") || mod == GetModuleHandleW(L"ntdll.dll") ||
+        mod == GetModuleHandleW(L"ws2_32.dll")) return;
 
-    IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    BYTE* base = (BYTE*)mod;
+    auto dos = (IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    auto nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (!dir.VirtualAddress) return;
 
-    IMAGE_IMPORT_DESCRIPTOR* imp = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress);
-    for (; imp->Name; ++imp) {
-        const char* dllName = (const char*)(base + imp->Name);
-        // Skip our own patch target entries we don't care about.
-        bool anyMatch = false;
-        for (auto& h : kHooks) if (EqualIgnoreCase(dllName, h.dllName)) { anyMatch = true; break; }
-        if (!anyMatch) continue;
-
-        IMAGE_THUNK_DATA* nameThunk = (IMAGE_THUNK_DATA*)(base +
-            (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
-        IMAGE_THUNK_DATA* addrThunk = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
-
-        for (; nameThunk->u1.AddressOfData; ++nameThunk, ++addrThunk) {
-            if (nameThunk->u1.Ordinal & IMAGE_ORDINAL_FLAG) continue; // skip by-ordinal
-            IMAGE_IMPORT_BY_NAME* byName = (IMAGE_IMPORT_BY_NAME*)(base + nameThunk->u1.AddressOfData);
-            for (auto& h : kHooks) {
-                if (!EqualIgnoreCase(dllName, h.dllName)) continue;
-                if (strcmp((const char*)byName->Name, h.funcName) != 0) continue;
-
-                DWORD old;
-                if (VirtualProtect(&addrThunk->u1.Function, sizeof(void*), PAGE_READWRITE, &old)) {
-                    addrThunk->u1.Function = (ULONG_PTR)h.replacement;
-                    VirtualProtect(&addrThunk->u1.Function, sizeof(void*), old, &old);
-                }
-                break;
-            }
-        }
-    }
+    for (auto imp = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); imp->Name; ++imp)
+        for (auto t = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk); t->u1.Function; ++t)
+            if (void* r = Replacement((void*)t->u1.Function))
+                WriteSlot((void**)&t->u1.Function, r);
 }
 
 static void PatchAllModules() {
-    HANDLE proc = GetCurrentProcess();
+    ResolveTargets();
     HMODULE mods[1024];
     DWORD needed = 0;
-    if (!EnumProcessModules(proc, mods, sizeof(mods), &needed)) return;
+    if (!EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &needed)) return;
     DWORD count = needed / sizeof(HMODULE);
+    if (count > 1024) count = 1024;
     for (DWORD i = 0; i < count; ++i) PatchModule(mods[i]);
 }
 
-// --- Inline (prologue) hooks -------------------------------------------------
-//
-// For each real target function we overwrite the first PATCH_LEN bytes with an
-// absolute jump to our stub. On x64 that's:
-//     48 B8 <8 byte addr>   ; mov rax, imm64
-//     FF E0                 ; jmp rax
-// On x86:
-//     B8 <4 byte addr>      ; mov eax, imm32
-//     FF E0                 ; jmp eax
-// Our stubs never return to the real function, so no trampoline is needed.
-
-#ifdef _WIN64
-static constexpr size_t PATCH_LEN = 12;
-#else
-static constexpr size_t PATCH_LEN = 7;
-#endif
-
-struct InlineTarget {
-    const char* dllName;
-    const char* funcName;
-    void*       hook;
-    bool        installed;
-    BYTE        original[PATCH_LEN];
-    void*       target;
-};
-
-static InlineTarget kInline[] = {
-    { "ws2_32.dll",  "connect",         (void*)Hook_connect },
-    { "ws2_32.dll",  "WSAConnect",      (void*)Hook_WSAConnect },
-    { "ws2_32.dll",  "getaddrinfo",     (void*)Hook_getaddrinfo },
-    { "ws2_32.dll",  "GetAddrInfoW",    (void*)Hook_GetAddrInfoW },
-    { "ws2_32.dll",  "gethostbyname",   (void*)Hook_gethostbyname },
-    { "ws2_32.dll",  "send",            (void*)Hook_send },
-    { "ws2_32.dll",  "sendto",          (void*)Hook_sendto },
-    { "ws2_32.dll",  "recv",            (void*)Hook_recv },
-    { "ws2_32.dll",  "recvfrom",        (void*)Hook_recvfrom },
-    { "ws2_32.dll",  "WSASend",         (void*)Hook_WSASend },
-    { "ws2_32.dll",  "WSARecv",         (void*)Hook_WSARecv },
-    { "wininet.dll", "InternetConnectA",(void*)Hook_InternetConnectA },
-    { "wininet.dll", "InternetConnectW",(void*)Hook_InternetConnectW },
-    { "wininet.dll", "InternetGetConnectedState",    (void*)Hook_InternetGetConnectedState },
-    { "wininet.dll", "InternetGetConnectedStateExA", (void*)Hook_InternetGetConnectedStateExA },
-    { "wininet.dll", "InternetGetConnectedStateExW", (void*)Hook_InternetGetConnectedStateExW },
-    { "wininet.dll", "InternetCheckConnectionA",     (void*)Hook_InternetCheckConnectionA },
-    { "wininet.dll", "InternetCheckConnectionW",     (void*)Hook_InternetCheckConnectionW },
-    { "winhttp.dll", "WinHttpConnect",  (void*)Hook_WinHttpConnect },
-};
-
-static void WriteJump(BYTE* at, void* dest) {
-#ifdef _WIN64
-    at[0] = 0x48; at[1] = 0xB8;              // mov rax, imm64
-    *(void**)(at + 2) = dest;                // 8 bytes
-    at[10] = 0xFF; at[11] = 0xE0;            // jmp rax
-#else
-    at[0] = 0xB8;                            // mov eax, imm32
-    *(void**)(at + 1) = dest;                // 4 bytes
-    at[5] = 0xFF; at[6] = 0xE0;              // jmp eax
-#endif
-}
-
-// Pause every other thread in this process while patching. If a thread were running
-// inside the bytes we're about to overwrite, resuming after would crash it.
-static DWORD SuspendOtherThreads(HANDLE* handles, DWORD maxH) {
-    DWORD count = 0;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-    THREADENTRY32 te{ sizeof(te) };
-    DWORD pid = GetCurrentProcessId(), self = GetCurrentThreadId();
-    if (Thread32First(snap, &te)) do {
-        if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
-        HANDLE h = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
-        if (!h) continue;
-        if (SuspendThread(h) == (DWORD)-1) { CloseHandle(h); continue; }
-        if (count < maxH) handles[count++] = h; else CloseHandle(h);
-    } while (Thread32Next(snap, &te));
-    CloseHandle(snap);
-    return count;
-}
-
-static void ResumeAndClose(HANDLE* handles, DWORD count) {
-    for (DWORD i = 0; i < count; ++i) { ResumeThread(handles[i]); CloseHandle(handles[i]); }
-}
-
-static void InstallInlineHooks() {
-    HANDLE suspended[2048];
-    DWORD  suspCount = SuspendOtherThreads(suspended, 2048);
-
-    for (auto& t : kInline) {
-        if (t.installed) continue;
-        HMODULE mod = GetModuleHandleA(t.dllName);
-        if (!mod) continue; // DLL not loaded yet — try again after next LoadLibrary
-        void* fn = (void*)GetProcAddress(mod, t.funcName);
-        if (!fn) continue;
-
-        // Skip if the first byte already looks like our jump prologue.
-        BYTE* bytes = (BYTE*)fn;
-#ifdef _WIN64
-        if (bytes[0] == 0x48 && bytes[1] == 0xB8) { t.installed = true; continue; }
-#else
-        if (bytes[0] == 0xB8 && bytes[5] == 0xFF && bytes[6] == 0xE0) { t.installed = true; continue; }
-#endif
-        DWORD old;
-        if (!VirtualProtect(fn, PATCH_LEN, PAGE_EXECUTE_READWRITE, &old)) continue;
-        memcpy(t.original, fn, PATCH_LEN);
-        WriteJump(bytes, t.hook);
-        VirtualProtect(fn, PATCH_LEN, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), fn, PATCH_LEN);
-        t.target = fn;
-        t.installed = true;
-    }
-
-    ResumeAndClose(suspended, suspCount);
+static void OpenLog() {
+    wchar_t temp[MAX_PATH], exe[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, temp) || !GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
+    wchar_t* name = wcsrchr(exe, L'\\');
+    name = name ? name + 1 : exe;
+    wchar_t dir[MAX_PATH];
+    if (swprintf_s(dir, L"%sGoOffline", temp) < 0) return;
+    CreateDirectoryW(dir, nullptr);
+    _snwprintf_s(g_logPath, _TRUNCATE, L"%s\\hook-%s-%lu.log", dir, name, GetCurrentProcessId());
+    Log(L"hooks loaded into %s", exe);
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
+        g_self = hModule;
         DisableThreadLibraryCalls(hModule);
-        PatchAllModules();      // IAT pass
-        InstallInlineHooks();   // inline pass
+        GetModuleFileNameW(hModule, g_selfPath, MAX_PATH);
+        OpenLog();
+        // Admins, SYSTEM and the owner may flip it; GoOffline signals it to release us.
+        wchar_t name[64];
+        swprintf_s(name, L"Global\\GoOffline.online.%lu", GetCurrentProcessId());
+        SECURITY_ATTRIBUTES sa{ sizeof(sa) };
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;OW)", SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr);
+        g_online = CreateEventW(&sa, TRUE, FALSE, name);
+        LocalFree(sa.lpSecurityDescriptor);
+        PatchAllModules();
     }
     return TRUE;
 }

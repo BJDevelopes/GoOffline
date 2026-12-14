@@ -20,6 +20,7 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<AppEntry> _apps = new();
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private bool _refreshing;
+    private int _tick;
 
     public MainWindow()
     {
@@ -37,6 +38,10 @@ public partial class MainWindow : Window
                 _apps.Add(new AppEntry(s.Path) { HardMode = s.HardMode });
         }
         EmptyHint.Visibility = _apps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+        // Lets hooks reach licensing services running as SYSTEM.
+        try { System.Diagnostics.Process.EnterDebugMode(); } catch { /* not elevated */ }
+        Closed += (_, _) => Release(_apps.SelectMany(a => a.ExtraBlocked));
 
         _timer.Tick += async (_, _) => await RefreshRunningAsync();
         _timer.Start();
@@ -144,14 +149,16 @@ public partial class MainWindow : Window
             {
                 // WFP kernel-level block + DLL injection so the app sees airplane-mode errors.
                 var blocked = UniversalBlockService.BlockAll(app.Path);
+                int helpers = blocked.Count - 1;
+                var related = BlockRelated(app.Path, blocked);
                 app.ExtraBlocked = blocked;
                 app.IsOffline = true;
                 int cut = 0;
                 foreach (var p in blocked) cut += CutConnections(p);
                 var hookResult = ApplyHardMode(app);
-                int helpers = blocked.Count - 1;
                 string helperBlurb = helpers > 0 ? $", {helpers} helper .exe(s)" : "";
                 SetStatus($"{app.Name} is offline" + helperBlurb +
+                    (related.Count > 0 ? $", also {Names(related)}" : "") +
                     (cut > 0 ? $" — dropped {cut} connection(s)" : "") + hookResult + ".");
 
                 var stray = FindStrayCopies(app.Path);
@@ -162,10 +169,7 @@ public partial class MainWindow : Window
             }
             else
             {
-                var toClear = app.ExtraBlocked.Count > 0 ? app.ExtraBlocked : new List<string> { app.Path };
-                UniversalBlockService.UnblockAll(toClear);
-                app.ExtraBlocked = new();
-                app.IsOffline = false;
+                GoOnline(app);
                 SetStatus($"{app.Name} is back online.");
                 Save();
             }
@@ -191,16 +195,53 @@ public partial class MainWindow : Window
                 return;
             }
             string blurb = result == InjectResult.Ok
-                ? $"{app.Name} started in airplane mode (PID {pid})."
+                ? $"{app.Name} started in airplane mode. Call log: %TEMP%\\GoOffline"
                 : $"{app.Name} started (PID {pid}), hook: {result}.";
             SetStatus(blurb);
         }
         catch (Exception ex) { SetStatus("Failed: " + ex.Message); }
     }
 
+    /// <summary>Unblock and unhook an app, keeping anything another offline app still needs.</summary>
+    private void GoOnline(AppEntry app)
+    {
+        var stillNeeded = _apps.Where(a => a != app && a.IsOffline)
+            .SelectMany(a => a.ExtraBlocked.Append(a.Path))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var toClear = app.ExtraBlocked.Append(app.Path).Where(p => !stillNeeded.Contains(p)).ToList();
+        UniversalBlockService.UnblockAll(toClear);
+        Release(toClear);
+        app.ExtraBlocked = new();
+        app.IsOffline = false;
+    }
+
+    private static void Release(IEnumerable<string> paths)
+    {
+        var set = paths.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var (pid, path) in ProcessService.Snapshot())
+            if (set.Contains(path)) InjectionService.SetOnline(pid, true);
+    }
+
+    /// <summary>Block related services/helpers not already in the list, adding them to it.</summary>
+    private static List<RelatedProgram> BlockRelated(string appPath, List<string> blocked)
+    {
+        var added = new List<RelatedProgram>();
+        foreach (var r in RelatedProgramFinder.Find(appPath))
+        {
+            if (blocked.Contains(r.Path, StringComparer.OrdinalIgnoreCase)) continue;
+            try { WfpService.Block(r.Path); } catch { continue; }
+            blocked.Add(r.Path);
+            added.Add(r);
+        }
+        return added;
+    }
+
+    private static string Names(List<RelatedProgram> related) =>
+        string.Join(", ", related.Select(r => $"{Path.GetFileName(r.Path)} ({r.Reason})"));
+
     private static string ApplyHardMode(AppEntry app)
     {
-        var s = InjectionService.InjectAll(app.Path);
+        var s = InjectionService.InjectAll(app.ExtraBlocked.Append(app.Path));
         var blurb = s.Blurb;
         return string.IsNullOrEmpty(blurb) ? "" : ", " + blurb;
     }
@@ -249,8 +290,7 @@ public partial class MainWindow : Window
         var app = (AppEntry)((Button)sender).DataContext;
         try
         {
-            var toClear = app.ExtraBlocked.Count > 0 ? app.ExtraBlocked : new List<string> { app.Path };
-            UniversalBlockService.UnblockAll(toClear);
+            GoOnline(app);
         }
         catch (Exception ex) { SetStatus("Failed: " + ex.Message); return; }
         _apps.Remove(app);
@@ -262,6 +302,7 @@ public partial class MainWindow : Window
         try
         {
             WfpService.UnblockAll();
+            Release(_apps.SelectMany(a => a.ExtraBlocked.Append(a.Path)));
             foreach (var a in _apps) { a.IsOffline = false; a.ExtraBlocked = new(); }
             Save();
             SetStatus("Everything is back online.");
@@ -287,8 +328,24 @@ public partial class MainWindow : Window
             });
             foreach (var a in _apps) a.IsRunning = running.Contains(a.Path);
             // Re-inject hooks into newly-spawned processes of offline apps.
-            foreach (var a in _apps.Where(a => a.IsOffline && a.IsRunning).ToList())
-                _ = Task.Run(() => InjectionService.InjectAll(a.Path));
+            var hookPaths = _apps.Where(a => a.IsOffline)
+                .SelectMany(a => a.ExtraBlocked.Append(a.Path)).ToList();
+            if (hookPaths.Count > 0)
+                await Task.Run(() => InjectionService.InjectAll(hookPaths));
+
+            // Localhost helpers only show up once the app is talking to them; look every few seconds.
+            if (++_tick % 10 == 0)
+            {
+                foreach (var app in _apps.Where(a => a.IsOffline && a.IsRunning).ToList())
+                {
+                    var known = app.ExtraBlocked.ToList();
+                    var related = await Task.Run(() => BlockRelated(app.Path, known));
+                    if (related.Count == 0 || !app.IsOffline) continue;
+                    app.ExtraBlocked = known;
+                    SetStatus($"{app.Name}: also offline now — {Names(related)}.");
+                    Save();
+                }
+            }
 
             // Catch new descendants spawned since the switch was flipped: if the main exe
             // is running and spawned a child whose path we haven't blocked yet, block it now.

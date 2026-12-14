@@ -28,6 +28,11 @@ public static class WfpService
 
     static readonly Guid CONDITION_ALE_APP_ID = new("d78e1e87-8644-4ea5-9437-d809ecefc971");
 
+    static readonly Guid CONDITION_FLAGS = new("632ce23b-5167-435c-86d7-e903684aa80c");
+
+    const uint FWP_UINT32                = 3;
+    const uint FWP_MATCH_FLAGS_NONE_SET  = 8;
+    const int  FWP_CONDITION_FLAG_IS_LOOPBACK = 1;
     const uint RPC_C_AUTHN_DEFAULT       = 0xFFFFFFFF;
     const uint FWPM_SESSION_FLAG_DYNAMIC = 1;
     const uint FWP_ACTION_BLOCK          = 0x00001001;
@@ -280,14 +285,23 @@ public static class WfpService
         var condPtr = IntPtr.Zero;
         try
         {
-            var cond = new NativeCondition
+            var app = new NativeCondition
             {
                 fieldKey = CONDITION_ALE_APP_ID,
                 matchType = FWP_MATCH_EQUAL,
                 condValue = new NativeCondValue { type = FWP_BYTE_BLOB_TYPE, value = appIdBlobPtr },
             };
-            condPtr = Marshal.AllocHGlobal(Marshal.SizeOf<NativeCondition>());
-            Marshal.StructureToPtr(cond, condPtr, false);
+            // Airplane mode leaves localhost working, so loopback traffic is not blocked.
+            var notLoopback = new NativeCondition
+            {
+                fieldKey = CONDITION_FLAGS,
+                matchType = FWP_MATCH_FLAGS_NONE_SET,
+                condValue = new NativeCondValue { type = FWP_UINT32, value = FWP_CONDITION_FLAG_IS_LOOPBACK },
+            };
+            int size = Marshal.SizeOf<NativeCondition>();
+            condPtr = Marshal.AllocHGlobal(size * 2);
+            Marshal.StructureToPtr(app, condPtr, false);
+            Marshal.StructureToPtr(notLoopback, condPtr + size, false);
 
             var filter = new NativeFilter
             {
@@ -295,7 +309,7 @@ public static class WfpService
                 layerKey = layerKey,
                 subLayerKey = OurSubLayerKey,
                 weight = new NativeValue { type = FWP_EMPTY },
-                numFilterConditions = 1,
+                numFilterConditions = 2,
                 filterCondition = condPtr,
                 action = new NativeAction { type = FWP_ACTION_BLOCK },
             };
