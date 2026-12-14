@@ -2,9 +2,11 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace GoOffline.Services;
 
@@ -23,7 +25,11 @@ public static class Diagnostics
     private static readonly HashSet<int> Watched = new();
     private static readonly Dictionary<int, InjectResult> HookResults = new();
     private static readonly List<Process> Alive = new(); // keeps Exited subscriptions alive
+    private static readonly HashSet<int> Expected = new();
     private static bool _listening;
+
+    /// <summary>A process we are about to hook; lines from anything else are ignored.</summary>
+    public static void Expect(int pid) { lock (Gate) Expected.Add(pid); }
 
     public static void Note(string text)
     {
@@ -49,10 +55,11 @@ public static class Diagnostics
     /// <summary>Note the exit code when this process ends.</summary>
     public static void Watch(int pid)
     {
-        lock (Gate) { if (!Watched.Add(pid)) return; }
+        lock (Gate) { if (Watched.Contains(pid)) return; }
         try
         {
             var p = Process.GetProcessById(pid);
+            lock (Gate) { if (!Watched.Add(pid)) { p.Dispose(); return; } }
             var name = Describe(pid);
             var seen = DateTime.Now;
             p.EnableRaisingEvents = true;
@@ -61,7 +68,7 @@ public static class Diagnostics
                 string code;
                 try { code = $"0x{p.ExitCode:X8}"; } catch { code = "unknown"; }
                 Note($"EXITED {name}: code {code}, {(DateTime.Now - seen).TotalSeconds:0.0}s after first seen");
-                lock (Gate) { Watched.Remove(pid); HookResults.Remove(pid); Alive.Remove(p); }
+                lock (Gate) { Watched.Remove(pid); HookResults.Remove(pid); Expected.Remove(pid); Alive.Remove(p); }
                 p.Dispose();
             };
             lock (Gate) Alive.Add(p);
@@ -77,23 +84,29 @@ public static class Diagnostics
     public static void Listen()
     {
         if (_listening) return;
-        _listening = true;
-        Accept();
+        // Claiming the first instance fails if something else already owns the name.
+        try { Accept(PipeOptions.FirstPipeInstance); _listening = true; }
+        catch (Exception ex) { Note("call log unavailable, pipe name is taken: " + ex.Message); }
     }
 
-    private static void Accept()
+    private static void Accept(PipeOptions extra = PipeOptions.None)
     {
-        // Hooked services run under various accounts, so any local process may send a line.
+        // Hooked services run under various accounts, so any local process may connect;
+        // Read drops everything that isn't from a process we hooked.
         var security = new PipeSecurity();
         security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
             PipeAccessRights.WriteData | PipeAccessRights.ReadAttributes | PipeAccessRights.Synchronize,
             AccessControlType.Allow));
-        security.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User!,
-            PipeAccessRights.FullControl, AccessControlType.Allow));
+        // When elevated, only administrators may add instances or change these rules.
+        var owner = Environment.IsPrivilegedProcess
+            ? new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null)
+            : WindowsIdentity.GetCurrent().User!;
+        security.SetOwner(owner);
+        security.AddAccessRule(new PipeAccessRule(owner, PipeAccessRights.FullControl, AccessControlType.Allow));
 
         var pipe = NamedPipeServerStreamAcl.Create(PipeName, PipeDirection.In,
             NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous, 8192, 0, security);
+            PipeOptions.Asynchronous | extra, 8192, 0, security);
         _ = Read(pipe);
     }
 
@@ -102,7 +115,14 @@ public static class Diagnostics
         try
         {
             await pipe.WaitForConnectionAsync().ConfigureAwait(false);
-            Accept(); // next listener before reading this one
+            // next listener before reading this one
+            try { Accept(); }
+            catch (Exception ex) { _listening = false; Note("call log stopped: " + ex.Message); }
+
+            // The kernel says who is connected; what the message claims is not trusted.
+            if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint client) || !IsOurs((int)client))
+                return;
+            int pid = (int)client;
 
             var buffer = new byte[4096];
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -112,15 +132,31 @@ public static class Diagnostics
                 total += n;
 
             // "<pid>|<message>"
-            var parts = Encoding.UTF8.GetString(buffer, 0, total).TrimEnd('\r', '\n').Split('|', 2);
-            if (parts.Length == 2 && int.TryParse(parts[0], out int pid))
-            {
-                Watch(pid);
-                Note($"{Describe(pid)} {parts[1]}");
-            }
+            var text = Encoding.UTF8.GetString(buffer, 0, total);
+            var message = new string(text[(text.IndexOf('|') + 1)..].Where(c => !char.IsControl(c)).ToArray());
+            Watch(pid);
+            Note($"{Describe(pid)} {message}");
         }
         catch { /* a broken client must not stop the listener */ }
         finally { pipe.Dispose(); }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint pid);
+
+    /// <summary>A process we hooked, or a child of one (the hooks pass themselves on).</summary>
+    private static bool IsOurs(int pid)
+    {
+        var parents = ProcessService.ParentMap();
+        lock (Gate)
+        {
+            for (int hops = 0; hops < 8; hops++)
+            {
+                if (Expected.Contains(pid)) return true;
+                if (!parents.TryGetValue(pid, out pid)) break;
+            }
+            return false;
+        }
     }
 
     // --- the report ---------------------------------------------------------------

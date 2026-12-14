@@ -182,6 +182,7 @@ public static class InjectionService
             IntPtr loadLib = GetProcAddress(k32, "LoadLibraryW");
             if (loadLib == IntPtr.Zero) return InjectResult.Transient;
 
+            Diagnostics.Expect(pid); // its hooks start logging as soon as the thread runs
             IntPtr thread = CreateRemoteThread(proc, IntPtr.Zero, 0, loadLib, remote, 0, IntPtr.Zero);
             if (thread == IntPtr.Zero)
                 return Marshal.GetLastWin32Error() == ErrorAccessDenied ? InjectResult.Protected : InjectResult.Transient;

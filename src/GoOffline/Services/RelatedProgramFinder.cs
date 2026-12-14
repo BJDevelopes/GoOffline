@@ -22,6 +22,7 @@ public static class RelatedProgramFinder
     private static readonly string[] NeverRelated =
     {
         "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "gooffline.exe",
+        "msedgewebview2.exe", "conhost.exe",
     };
 
     public static List<RelatedProgram> Find(string appExe)

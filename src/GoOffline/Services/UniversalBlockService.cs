@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 
 namespace GoOffline.Services;
@@ -20,6 +21,32 @@ public static class UniversalBlockService
         "setup.exe", "installer.exe", "update.exe", "updater.exe",
         "crashreport.exe", "crash_handler.exe", "crashpad_handler.exe",
     };
+
+    private static readonly string[] InfrastructureNames =
+    {
+        "conhost.exe", "msedgewebview2.exe", "RuntimeBroker.exe",
+        "dllhost.exe", "WerFault.exe", "fontdrvhost.exe", "sihost.exe",
+        "consent.exe", "OpenWith.exe", "backgroundTaskHost.exe",
+        "smartscreen.exe", "SearchProtocolHost.exe", "SearchFilterHost.exe",
+    };
+
+    public static bool IsInfrastructure(string path)
+    {
+        var name = Path.GetFileName(path);
+        if (InfrastructureNames.Contains(name, StringComparer.OrdinalIgnoreCase))
+            return true;
+        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows) + Path.DirectorySeparatorChar;
+        if (path.StartsWith(windows, StringComparison.OrdinalIgnoreCase))
+            return true;
+        try
+        {
+            var company = FileVersionInfo.GetVersionInfo(path).CompanyName ?? "";
+            if (company.StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        catch { }
+        return false;
+    }
 
     /// <summary>Every .exe under exePath's folder that we should block together with it.</summary>
     public static List<string> SiblingExes(string exePath)
@@ -72,12 +99,14 @@ public static class UniversalBlockService
     public static List<string> BlockAll(string mainExe)
     {
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { mainExe };
-        foreach (var sibling in SiblingExes(mainExe)) paths.Add(sibling);
+        foreach (var sibling in SiblingExes(mainExe))
+            if (!IsInfrastructure(sibling)) paths.Add(sibling);
 
         var rootPids = ProcessService.Snapshot()
             .Where(kv => kv.Value.Equals(mainExe, StringComparison.OrdinalIgnoreCase))
             .Select(kv => kv.Key).ToList();
-        foreach (var child in DescendantsOf(rootPids).Values) paths.Add(child);
+        foreach (var child in DescendantsOf(rootPids).Values)
+            if (!IsInfrastructure(child)) paths.Add(child);
 
         foreach (var p in paths)
         {

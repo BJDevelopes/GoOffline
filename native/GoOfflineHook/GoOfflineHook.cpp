@@ -42,6 +42,20 @@ static bool Offline() {
 
 // Lines go to GoOffline over a pipe, so no process ever writes a log file. SECURITY_ANONYMOUS
 // stops whoever owns the pipe from impersonating us if we are a privileged service.
+static void WriteWithTimeout(HANDLE pipe, const char* data, DWORD size) {
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) return;
+    DWORD written;
+    // Whoever owns the pipe must not be able to stall the program by not reading.
+    if (!WriteFile(pipe, data, size, nullptr, &ov) && GetLastError() == ERROR_IO_PENDING &&
+        WaitForSingleObject(ov.hEvent, 100) != WAIT_OBJECT_0) {
+        CancelIo(pipe);
+        GetOverlappedResult(pipe, &ov, &written, TRUE);
+    }
+    CloseHandle(ov.hEvent);
+}
+
 static void Log(const wchar_t* fmt, ...) {
     DWORD err = GetLastError();
     if (InterlockedIncrement(&g_logLines) <= 2000) {
@@ -55,10 +69,9 @@ static void Log(const wchar_t* fmt, ...) {
         int len = WideCharToMultiByte(CP_UTF8, 0, msg, -1, utf8, sizeof(utf8), nullptr, nullptr);
         for (int attempt = 0; len > 1 && attempt < 3; ++attempt) {
             HANDLE pipe = CreateFileW(LOG_PIPE, FILE_WRITE_DATA, 0, nullptr, OPEN_EXISTING,
-                                      SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
+                                      FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
             if (pipe != INVALID_HANDLE_VALUE) {
-                DWORD written;
-                WriteFile(pipe, utf8, len - 1, &written, nullptr);
+                WriteWithTimeout(pipe, utf8, len - 1);
                 CloseHandle(pipe);
                 break;
             }
